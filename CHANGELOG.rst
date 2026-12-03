@@ -103,6 +103,9 @@ Bug Fixes:
 ----------
 - ``import hippynn`` failed when the ``lammps`` package was installed but ``lammps.mliap`` could not
   locate the python shared library.
+- ``MLIAPInterface`` with KOKKOS moved the LAMMPS data to the model's device and wrote energies and forces
+  there, so a model on a different device than the LAMMPS data lost its atom energies. After an error,
+  it also kept its reference to the LAMMPS data, which then failed to pickle.
 - ``LocalChargeEnergy`` used its linear layers for the quadratic term; it now uses ``layers_quad``.
 - ``ChEQNode`` warned about periodic boundaries when none were present, and not when they were.
 - Fixed dtype bug in ``OneHotSpecies`` species indexing.
