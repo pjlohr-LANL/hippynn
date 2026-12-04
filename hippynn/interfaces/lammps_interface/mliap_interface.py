@@ -38,6 +38,7 @@ class MLIAPInterface(MLIAPUnified):
         compute_dtype=torch.float32,
         energy_unit: float = None,
         distance_unit: float = None,
+        atom_properties: dict = None,
     ):
         """
         :param energy_node: Node for energy
@@ -52,6 +53,14 @@ class MLIAPInterface(MLIAPUnified):
         :param distance_unit: If present, multi input distances by this much as well as dividing into output forces.
             If your model was trained to accept nm as input and lammps uses Angstroms,
             use distance_unit = ase.units.nm = 10.
+        :param atom_properties: optional dictionary of names to per-atom nodes of the model, such as atom charges.
+            After each force evaluation, ``atom_property_values`` maps each name to its values for the local
+            atoms, and ``atom_property_callback(values, data)`` is called if it is set, for example to copy them
+            into LAMMPS per-atom vectors. The values are in the model's units: ``energy_unit`` and
+            ``distance_unit`` aren't applied to them. A step without local atoms, or one whose model evaluation fails,
+            leaves ``atom_property_values`` empty. An exception raised by the callback propagates unchanged, after the
+            step's energies, forces and ``atom_property_values`` are set. The callback isn't saved when the interface
+            is pickled.
         """
         super().__init__()
         if settings.PYTORCH_GPU_MEM_FRAC < 1.0:
@@ -61,9 +70,13 @@ class MLIAPInterface(MLIAPUnified):
         self.model_device = model_device
         self.energy_unit = energy_unit
         self.distance_unit = distance_unit
+        atom_properties = dict(atom_properties or {})
+        self.atom_property_names = tuple(atom_properties)
+        self.atom_property_callback = None
+        self.atom_property_values = {}
 
         # Build the calculator
-        self.rcutfac, self.species_set, self.graph = setup_LAMMPS_graph(energy_node)
+        self.rcutfac, self.species_set, self.graph = setup_LAMMPS_graph(energy_node, atom_properties)
         self.nparams = sum(p.nelement() for p in self.graph.parameters())
         self.compute_dtype = compute_dtype
         self.graph.to(compute_dtype)
@@ -184,6 +197,7 @@ class MLIAPInterface(MLIAPUnified):
         :return None
         This function writes results to the input `data`.
         """
+        self.atom_property_values = {}  # No values from an earlier step survive an empty or failed evaluation.
 
         # If there are no local atoms, do nothing
         nlocal = self.as_tensor(data.nlistatoms)
@@ -214,7 +228,7 @@ class MLIAPInterface(MLIAPUnified):
 
             # note your sign for rij might need to be +1 or -1, depending on how your implementation works
             inputs = [z_vals, pair_i, pair_j, -rij, nlocal]
-            atom_energy, total_energy, fij = self.graph(*inputs)
+            atom_energy, total_energy, fij, *property_values = self.graph(*inputs)
         finally:
             self.mliap_data = None  # unhook data, see hooking above, also on errors.
 
@@ -256,10 +270,20 @@ class MLIAPInterface(MLIAPUnified):
                 else:
                     data.update_pair_forces_gpu(fij)
 
+        self.atom_property_values = {
+            name: value.detach() for name, value in zip(self.atom_property_names, property_values)
+        }
+        if self.atom_property_callback is not None and self.atom_property_values:
+            self.atom_property_callback(self.atom_property_values, data)
+
     def __getstate__(self):
         self.species_set = self.species_set.to(torch.device("cpu"))
         self.graph.to(torch.device("cpu"))
-        return self.__dict__.copy()
+        state = self.__dict__.copy()
+        # A callback usually refers to the running LAMMPS instance, which doesn't outlive it.
+        state["atom_property_callback"] = None
+        state["atom_property_values"] = {}
+        return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
@@ -274,6 +298,10 @@ class MLIAPInterface(MLIAPUnified):
             self.energy_unit = None
         if not hasattr(self, "distance_unit"):
             self.distance_unit = None
+        if not hasattr(self, "atom_property_names"):
+            self.atom_property_names = ()
+            self.atom_property_callback = None
+            self.atom_property_values = {}
 
         self.species_set = self.species_set.to(self.model_device)
         self.graph.to(self.model_device)

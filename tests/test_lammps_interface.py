@@ -16,7 +16,7 @@ try:
 except (ImportError, OSError) as error:  # OSError: lammps.mliap could not locate the python shared library.
     pytest.skip(f"lammps.mliap is not importable: {error}", allow_module_level=True)
 
-from hippynn.graphs import GraphModule, inputs, networks, physics, targets
+from hippynn.graphs import GraphModule, inputs, make_ensemble, networks, physics, targets
 from hippynn.interfaces.lammps_interface import MLIAPInterface
 
 from conftest import ignore_sensitivity_warning
@@ -30,6 +30,11 @@ WATER_ELEMS = [ELEMENTS.index("O"), ELEMENTS.index("H"), ELEMENTS.index("H")]
 
 
 def energy_node(seed=0):
+    return charge_model(seed)[0]
+
+
+def charge_model(seed=0):
+    """An energy target and a charge target on one network."""
     torch.manual_seed(seed)
     species = inputs.SpeciesNode(db_name="Z")
     positions = inputs.PositionsNode(db_name="R")
@@ -49,7 +54,7 @@ def energy_node(seed=0):
             resnet=True,
         ),
     )
-    return targets.HEnergyNode("E", network)
+    return targets.HEnergyNode("E", network), targets.HChargeNode("Q", network)
 
 
 def predict(energy):
@@ -159,6 +164,106 @@ def test_mliap_writes_kokkos_results_to_the_device_of_the_lammps_data():
     assert data.energy == pytest.approx(expected_energy, abs=1e-4)
     assert float(data.eatoms.sum()) == pytest.approx(expected_energy, abs=1e-4)
     assert data.pair_forces == [("cpu", "cpu")]
+
+
+
+def model_charges(charges):
+    species = charges.find_unique_relative(inputs.SpeciesNode)
+    positions = charges.find_unique_relative(inputs.PositionsNode)
+    model = GraphModule([species, positions], [charges.atom_charges])
+    (values,) = model(torch.tensor([WATER_Z]), torch.tensor(WATER_R[None], dtype=torch.float32))
+    return values.detach().numpy().reshape(-1)
+
+
+@ignore_sensitivity_warning
+def test_mliap_reports_multiple_channels_in_local_atom_order():
+    energy, charges = charge_model()
+    network = energy.find_unique_relative(networks.Hipnn)
+    scores = network.feature_nodes[-1]
+    prop = {"charges": charges.atom_charges, "scores": scores}
+    plain, with_outputs = StandInData(), StandInData()
+    # The last atom is a ghost. Preserve the input order of the two owned atoms.
+    plain.nlistatoms = with_outputs.nlistatoms = 2
+    MLIAPInterface(energy, ELEMENTS).compute_forces(plain)
+    unified = MLIAPInterface(energy, ELEMENTS, atom_properties=prop)
+    received = []
+    unified.atom_property_callback = lambda values, data: received.append((values, data))
+    unified.compute_forces(with_outputs)
+
+    direct = GraphModule([energy.find_unique_relative(inputs.SpeciesNode),
+                          energy.find_unique_relative(inputs.PositionsNode)], [charges.atom_charges, scores])
+    expected = direct(torch.tensor([WATER_Z]), torch.tensor(WATER_R[None], dtype=torch.float32))
+    assert len(received) == 1 and received[0][1] is with_outputs
+    values = received[0][0]
+    assert tuple(values) == tuple(prop)
+    assert values["scores"].shape == (2, 8)
+    for name, prediction in zip(prop, expected):
+        torch.testing.assert_close(values[name], prediction[:2].detach())
+    assert with_outputs.energy == pytest.approx(plain.energy)
+    np.testing.assert_allclose(with_outputs.eatoms, plain.eatoms)
+    np.testing.assert_allclose(with_outputs.f, plain.f)
+
+    # A step without local atoms computes nothing and must not report the last step's values.
+    with_outputs.nlistatoms = 0
+    unified.compute_forces(with_outputs)
+    assert unified.atom_property_values == {} and len(received) == 1
+
+
+@ignore_sensitivity_warning
+def test_mliap_raises_a_callback_error_after_writing_the_step():
+    energy, charges = charge_model()
+    unified = MLIAPInterface(energy, ELEMENTS, atom_properties={"charges": charges.atom_charges})
+
+    def broken_callback(values, data):
+        raise RuntimeError("the callback failed")
+
+    unified.atom_property_callback = broken_callback
+    data = StandInData()
+    with pytest.raises(RuntimeError, match="the callback failed"):
+        unified.compute_forces(data)
+    assert data.energy == pytest.approx(predict(energy)[0], abs=1e-5)
+    assert tuple(unified.atom_property_values) == ("charges",)
+    assert unified.mliap_data is None
+
+
+@ignore_sensitivity_warning
+def test_mliap_pickles_without_its_atom_property_callback():
+    energy, charges = charge_model()
+    unified = MLIAPInterface(energy, ELEMENTS, atom_properties={"charges": charges.atom_charges})
+    unified.atom_property_callback = lambda values, data: None  # A lambda can't be pickled.
+    loaded = unpickled(unified)
+    assert loaded.atom_property_callback is None
+    loaded.compute_forces(StandInData())
+    np.testing.assert_allclose(loaded.atom_property_values["charges"].numpy().reshape(-1), model_charges(charges),
+                               atol=1e-6)
+
+
+@ignore_sensitivity_warning
+def test_mliap_reports_the_atom_energy_spread_of_an_ensemble():
+    members, graphs, member_atom_energies = [], [], []
+    for seed in (0, 1):
+        energy, _ = charge_model(seed)
+        energy.atom_energies.db_name = "atomenergies"
+        graph = GraphModule([energy.find_unique_relative(inputs.SpeciesNode),
+                             energy.find_unique_relative(inputs.PositionsNode)], [energy.atom_energies])
+        # The members' own predictions, before make_ensemble merges their inputs.
+        (atom_energies,) = graph(torch.tensor([WATER_Z]), torch.tensor(WATER_R[None], dtype=torch.float32))
+        member_atom_energies.append(atom_energies.detach().numpy().reshape(-1))
+        members.append(predict(energy))
+        graphs.append(graph)
+    ensemble, (_, outputs) = make_ensemble(graphs, quiet=True)
+    assert outputs == {"atomenergies": 2}
+    atom_energies = ensemble.unique_node_from_name("ensemble_atomenergies")
+    unified = MLIAPInterface(atom_energies.mean, ELEMENTS, atom_properties={"atom_energy_std": atom_energies.std})
+    data = StandInData()
+    unified.compute_forces(data)
+
+    assert data.energy == pytest.approx(np.mean([e for e, _ in members]), abs=1e-5)
+    np.testing.assert_allclose(data.f, np.mean([f for _, f in members], axis=0), atol=1e-5)
+    # make_ensemble reports the sample standard deviation over the members.
+    expected = np.std(member_atom_energies, axis=0, ddof=1)
+    np.testing.assert_allclose(unified.atom_property_values["atom_energy_std"].numpy().reshape(-1), expected,
+                               atol=1e-5)
 
 
 @ignore_sensitivity_warning
