@@ -12,13 +12,17 @@ from ...graphs.nodes.physics import VecMag, GradientNode
 from ...graphs.nodes.tags import PairIndexer, Encoder
 
 
-def setup_LAMMPS_graph(energy):
+def setup_LAMMPS_graph(energy, atom_properties=None):
     """
 
     :param energy: energy node for lammps interface
-    :return: graph for computing from lammps MLIAP unified inputs.
+    :param atom_properties: optional dictionary of names to per-atom nodes (such as atom charges) of the same
+        model, which the graph also computes for the local atoms.
+    :return: graph for computing from lammps MLIAP unified inputs. It returns the local atom energies, the total
+        local energy, the pair forces, and then one tensor of local-atom values per entry of ``atom_properties``.
     """
-    required_nodes = [energy]
+    atom_properties = dict(atom_properties or {})
+    required_nodes = [energy, *atom_properties.values()]
 
     why = "Generating LAMMPS Calculator interface"
     subgraph = get_subgraph(required_nodes)
@@ -76,7 +80,7 @@ def setup_LAMMPS_graph(energy):
             replace_node(pi.pair_dist, mapped_node.pair_dist, disconnect_old=False)
             pi.disconnect()
 
-    energy, *new_required = new_required
+    energy, *property_nodes = new_required
     try:
         atom_energies = energy.atom_energies
     except AttributeError:
@@ -93,7 +97,16 @@ def setup_LAMMPS_graph(energy):
     local_atom_energy = LocalAtomEnergyNode("local_atom_energy", (atom_energies, in_nlocal))
     grad_rij = GradientNode("grad_rij", (local_atom_energy.total_local_energy, in_pair_coord), -1)
 
-    implemented_nodes = local_atom_energy.local_atom_energies, local_atom_energy.total_local_energy, grad_rij
+    local_properties = []
+    for name, node in zip(atom_properties, property_nodes):
+        try:
+            node = index_type_coercion(node, IdxType.Atoms)
+        except ValueError:
+            raise RuntimeError(f"Atom property {name!r} must be a per-atom node (IdxType.Atoms).")
+        local_properties.append(LocalAtomPropertyNode(f"local_{name}", (node, in_nlocal)))
+
+    implemented_nodes = (local_atom_energy.local_atom_energies, local_atom_energy.total_local_energy, grad_rij,
+                         *local_properties)
 
     check_link_consistency((*new_inputs, *implemented_nodes))
     mod = GraphModule(new_inputs, implemented_nodes)
@@ -140,4 +153,18 @@ class LocalAtomEnergyNode(AutoModule, ExpandParents, MultiNode):
 
     def __init__(self, name, parents, module="auto", **kwargs):
         parents = self.expand_parents(parents)
+        super().__init__(name, parents, module=module, **kwargs)
+
+
+class LocalAtomsProperty(torch.nn.Module):
+    def forward(self, all_atom_values, nlocal):
+        return all_atom_values[:nlocal]
+
+
+class LocalAtomPropertyNode(AutoModule, SingleNode):
+    input_names = "all_atom_values", "nlocal"
+    auto_module_class = LocalAtomsProperty
+
+    def __init__(self, name, parents, module="auto", **kwargs):
+        self.index_state = None  # Local atoms only, which no hippynn index type describes.
         super().__init__(name, parents, module=module, **kwargs)

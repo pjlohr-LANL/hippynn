@@ -41,6 +41,29 @@ the ``pair_style mliap unified`` command in lammps, and ``after loading`` would 
 to run including the ``pair_style`` command and anything to run afterwards.
 
 
+Per-atom outputs
+----------------
+
+Other per-atom outputs of the model, such as charges or classification scores, can be computed with the energy.
+Pass them as ``atom_properties``, a dictionary of names to per-atom nodes. After each force evaluation,
+``unified.atom_property_values`` maps each name to a tensor whose first dimension is the local atoms in LAMMPS
+order. Additional dimensions, such as the class channels, retain their model shape. The interface calls
+``unified.atom_property_callback(values, data)`` if it is set::
+
+    unified = MLIAPInterface(energy_node, ["O", "H"], atom_properties={"charges": charge_node.atom_charges})
+
+    def to_lammps(values, data):
+        # Local atoms come first in LAMMPS' per-atom arrays.
+        charges = lmp.numpy.extract_atom("q")
+        charges[: len(values["charges"])] = values["charges"].reshape(-1).cpu().numpy()
+
+    unified.atom_property_callback = to_lammps
+
+The callback runs inside the pair style's force computation, so fixes later in the same step, such as
+``fix efield``, and computes and dumps see the new values. Only the local atoms are written; ghost atoms
+keep the values LAMMPS last communicated. The callback isn't saved when the interface is pickled.
+
+
 Using LAMMPS activation communication
 -------------------------------------
 

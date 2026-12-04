@@ -27,6 +27,11 @@ WATER_ELEMS = [ELEMENTS.index("O"), ELEMENTS.index("H"), ELEMENTS.index("H")]
 
 
 def energy_node(seed=0):
+    return charge_model(seed)[0]
+
+
+def charge_model(seed=0):
+    """An energy target and a charge target on one network."""
     torch.manual_seed(seed)
     species = inputs.SpeciesNode(db_name="Z")
     positions = inputs.PositionsNode(db_name="R")
@@ -46,7 +51,7 @@ def energy_node(seed=0):
             resnet=True,
         ),
     )
-    return targets.HEnergyNode("E", network)
+    return targets.HEnergyNode("E", network), targets.HChargeNode("Q", network)
 
 
 def predict(energy):
@@ -157,6 +162,67 @@ def test_mliap_writes_kokkos_results_to_the_device_of_the_lammps_data():
     assert float(data.eatoms.sum()) == pytest.approx(expected_energy, abs=1e-4)
     assert data.pair_forces == [("cpu", "cpu")]
 
+
+
+def model_charges(charges):
+    species = charges.find_unique_relative(inputs.SpeciesNode)
+    positions = charges.find_unique_relative(inputs.PositionsNode)
+    model = GraphModule([species, positions], [charges.atom_charges])
+    (values,) = model(torch.tensor([WATER_Z]), torch.tensor(WATER_R[None], dtype=torch.float32))
+    return values.detach().numpy().reshape(-1)
+
+
+@ignore_sensitivity_warning
+def test_mliap_reports_atom_properties_of_the_local_atoms():
+    energy, charges = charge_model()
+    unified = MLIAPInterface(energy, ELEMENTS, atom_properties={"charges": charges.atom_charges})
+    received = []
+    unified.atom_property_callback = lambda values, data: received.append(values)
+    unified.compute_forces(StandInData())
+    np.testing.assert_allclose(unified.atom_property_values["charges"].numpy().reshape(-1), model_charges(charges),
+                               atol=1e-6)
+    assert received == [unified.atom_property_values]
+
+
+@ignore_sensitivity_warning
+def test_mliap_reports_multiple_channels_in_local_atom_order():
+    energy, charges = charge_model()
+    network = energy.find_unique_relative(networks.Hipnn)
+    scores = network.feature_nodes[-1]
+    prop = {"charges": charges.atom_charges, "scores": scores}
+    plain, with_outputs = StandInData(), StandInData()
+    # The last atom is a ghost. Preserve the input order of the two owned atoms.
+    plain.nlistatoms = with_outputs.nlistatoms = 2
+    MLIAPInterface(energy, ELEMENTS).compute_forces(plain)
+    unified = MLIAPInterface(energy, ELEMENTS, atom_properties=prop)
+    received = []
+    unified.atom_property_callback = lambda values, data: received.append((values, data))
+    unified.compute_forces(with_outputs)
+
+    direct = GraphModule([energy.find_unique_relative(inputs.SpeciesNode),
+                          energy.find_unique_relative(inputs.PositionsNode)], [charges.atom_charges, scores])
+    expected = direct(torch.tensor([WATER_Z]), torch.tensor(WATER_R[None], dtype=torch.float32))
+    assert len(received) == 1 and received[0][1] is with_outputs
+    values = received[0][0]
+    assert tuple(values) == tuple(prop)
+    assert values["scores"].shape == (2, 8)
+    for name, prediction in zip(prop, expected):
+        torch.testing.assert_close(values[name], prediction[:2].detach())
+    assert with_outputs.energy == pytest.approx(plain.energy)
+    np.testing.assert_allclose(with_outputs.eatoms, plain.eatoms)
+    np.testing.assert_allclose(with_outputs.f, plain.f)
+
+
+@ignore_sensitivity_warning
+def test_mliap_pickles_without_its_atom_property_callback():
+    energy, charges = charge_model()
+    unified = MLIAPInterface(energy, ELEMENTS, atom_properties={"charges": charges.atom_charges})
+    unified.atom_property_callback = lambda values, data: None  # A lambda can't be pickled.
+    loaded = unpickled(unified)
+    assert loaded.atom_property_callback is None
+    loaded.compute_forces(StandInData())
+    np.testing.assert_allclose(loaded.atom_property_values["charges"].numpy().reshape(-1), model_charges(charges),
+                               atol=1e-6)
 
 @ignore_sensitivity_warning
 def test_mliap_runs_in_lammps():

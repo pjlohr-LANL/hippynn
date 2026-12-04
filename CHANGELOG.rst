@@ -83,6 +83,9 @@ New Features:
 - Added the ``SerializableNode`` mixin, which lets node classes declare the
   attributes stored in their serialized records. ``InputNode`` and ``AutoModule``
   use it.
+- ``MLIAPInterface`` takes ``atom_properties``: per-atom outputs, such as charges, computed with the
+  energy for the local atoms and passed to an optional callback, for example to copy them into
+  LAMMPS per-atom vectors such as ``q`` or a ``fix property/atom`` vector.
 
 
 
