@@ -30,7 +30,7 @@ def energy_node(seed=0):
     return charge_model(seed)[0]
 
 
-def charge_model(seed=0):
+def charge_model(seed=0, n_interaction_layers=2):
     """An energy target and a charge target on one network."""
     torch.manual_seed(seed)
     species = inputs.SpeciesNode(db_name="Z")
@@ -45,7 +45,7 @@ def charge_model(seed=0):
             dist_soft_min=0.5,
             dist_soft_max=2.5,
             dist_hard_max=3.0,
-            n_interaction_layers=2,
+            n_interaction_layers=n_interaction_layers,
             n_atom_layers=1,
             sensitivity_type="inverse",
             resnet=True,
@@ -133,6 +133,30 @@ def test_mliap_matches_the_model_with_species_in_model_order():
     assert data.energy == pytest.approx(expected_energy, abs=1e-5)
     assert data.eatoms.sum() == pytest.approx(expected_energy, abs=1e-5)
     np.testing.assert_allclose(data.f, expected_forces, atol=1e-5)
+
+
+@ignore_sensitivity_warning
+@pytest.mark.parametrize("has_list_counts", [True, False])
+def test_mliap_refuses_interacting_ghosts_without_their_neighbors(has_list_counts):
+    data = StandInData()
+    data.nlocal = data.nlistatoms = 2
+    if has_list_counts:
+        data.natomneigh = data.nlistatoms
+    owned_centers = data.pair_i < data.nlocal
+    data.pair_i = data.pair_i[owned_centers]
+    data.pair_j = data.pair_j[owned_centers]
+    data.rij = data.rij[owned_centers]
+    data.npairs = len(data.pair_i)
+
+    multilayer = unpickled(MLIAPInterface(energy_node(), ELEMENTS))
+    with pytest.raises(RuntimeError, match="interacting ghost atoms without ghost-centered neighbors"):
+        multilayer.compute_forces(data)
+    assert data.energy is None
+    assert multilayer.mliap_data is None
+
+    single_layer, _ = charge_model(n_interaction_layers=1)
+    MLIAPInterface(single_layer, ELEMENTS).compute_forces(data)
+    assert np.isfinite(data.energy)
 
 
 @ignore_sensitivity_warning

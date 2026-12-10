@@ -82,6 +82,27 @@ However, whether the simulation is overall faster or slower can depend on many o
 the simulation setup, such as how it is partitioned across processors, what the structure of the
 model is, and many factors in the underlying hardware.
 
+
+Multilayer models without feature exchange
+------------------------------------------
+
+Without feature exchange, every ghost atom that interacts with a local atom needs its own neighbors,
+so that the model can compute that ghost's features for the next layer. This applies whenever LAMMPS
+has ghost atoms: in periodic systems, even on one MPI rank, and in any system split across several
+ranks. Set the ``ghostneigh_flag`` of the pair style to ``1``, and set ``comm_modify cutoff`` to at
+least the number of interaction layers times the interaction cutoff, plus the neighbor skin. For
+example, for two layers with a 5.5 Å cutoff and a 2.0 Å skin in LAMMPS metal units::
+
+    pair_style mliap unified model.pt 1
+    pair_coeff * * Al
+    neighbor 2.0 bin
+    comm_modify cutoff 13.0
+
+With feature exchange (KOKKOS ML-IAP and HIPPYNN_COMM_FEATURES_LAMMPS), leave the ``ghostneigh_flag``
+at ``0``. Running the model on a GPU doesn't by itself turn on feature exchange. If a multilayer model
+sees interacting ghost atoms with neither feature exchange nor their own neighbors, HIPPYNN raises an
+error instead of computing wrong forces.
+
 For more information, see the `LAMMPS mliap documentation <lammps_mliap_docs_>`_ and
 the `LAMMPS kokkos documentation <lammps_kokkos_docs_>`_
 

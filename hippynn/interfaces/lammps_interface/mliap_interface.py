@@ -85,6 +85,11 @@ class MLIAPInterface(MLIAPUnified):
         self.handles = []
         self.using_kokkos = None
         self.memory_set = None
+        self._interaction_layers = max(
+            (len(module.interaction_layers) for module in self.graph.modules()
+             if isinstance(module, tuple(LAMMPS_COMM_MODULES))),
+            default=0,
+        )
 
 
     def compute_gradients(self, data):
@@ -110,13 +115,30 @@ class MLIAPInterface(MLIAPUnified):
             # Test if we are using lammps-kokkos or not. Is there a more clear way to do that?
             self.using_kokkos = "kokkos" in self.mliap_data.__class__.__module__.lower()
 
-        if settings.COMM_FEATURES_LAMMPS:  # Setting the comm handles is selected
-            if not self.handles:  # no handles have been installed yet
-                if hasattr(self.mliap_data, "forward_exchange"):  # this is a compatible version of lammps
-                    self.install_lammps_comm_hooks()
-                else:
-                    warnings.warn("Lammps feature communication was requested but not available in this "
-                                  "version of lammps.")
+        if settings.COMM_FEATURES_LAMMPS and self._interaction_layers > 1 and not self.handles:
+            if all(callable(getattr(self.mliap_data, exchange, None))
+                   for exchange in ("forward_exchange", "reverse_exchange")):
+                self.install_lammps_comm_hooks()
+
+    def _check_ghost_neighbors(self, data, pair_i, pair_j):
+        if self._interaction_layers <= 1 or self.handles:
+            return
+        owned_atoms = getattr(data, "nlocal", data.nlistatoms)
+        if data.ntotal <= owned_atoms:
+            return
+        # When LAMMPS provides the list counts, avoid inspecting the pairs on
+        # the configured ghost-neighbor path, even if this step has no such pairs.
+        if getattr(data, "natomneigh", data.nlistatoms) > data.nlistatoms:
+            return
+        # A ghost used as a neighbor needs its own neighbors for the next layer.
+        # The pair arrays also cover older bridges that lack the list counts.
+        if (pair_j >= owned_atoms).any() and not (pair_i >= owned_atoms).any():
+            raise RuntimeError(
+                "Multilayer HIPPYNN found interacting ghost atoms without ghost-centered neighbors "
+                "or LAMMPS feature exchange. Use 'pair_style mliap unified MODEL 1' and set "
+                "'comm_modify cutoff' to cover all interaction layers plus the neighbor skin, "
+                "or use KOKKOS ML-IAP with HIPPYNN_COMM_FEATURES_LAMMPS enabled."
+            )
 
 
     def install_lammps_comm_hooks(self):
@@ -212,6 +234,7 @@ class MLIAPInterface(MLIAPUnified):
             if npairs > 0:
                 pair_i = self.as_tensor(data.pair_i).type(torch.int64)
                 pair_j = self.as_tensor(data.pair_j).type(torch.int64)
+                self._check_ghost_neighbors(data, pair_i, pair_j)
                 rij = self.as_tensor(data.rij).type(self.compute_dtype)
             else:
                 pair_i = self.empty_tensor(0).type(torch.int64)
