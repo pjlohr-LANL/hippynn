@@ -37,6 +37,28 @@ def model(layers, length=1.0):
     return targets.HEnergyNode("E", network), outputs
 
 
+def parameter_hash(*nodes):
+    """A fingerprint of the weights of the modules behind ``nodes``, equal across HIPPYNN versions for equal weights."""
+    import hashlib
+
+    modules, seen, stack = {}, set(), list(nodes)
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        module = getattr(node, "torch_module", None)
+        if isinstance(module, torch.nn.Module):
+            modules[node.name] = module
+        stack.extend(getattr(node, "parents", ()))
+    digest = hashlib.sha256()
+    for name in sorted(modules):
+        for key, value in sorted(modules[name].state_dict().items()):
+            digest.update(f"{name}.{key}".encode())
+            digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()[:16]
+
+
 def sites_per_edge(n):
     """Even, at least 8 (a box wider than 3 interaction layers' reach), with room for n atoms in the low-x half."""
     sites = 8

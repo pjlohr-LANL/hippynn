@@ -26,18 +26,25 @@ Run these on a GPU node, from the checkout:
 
        python validation/mliap/probe_device.py $PWD cuda
 
-3. Validation matrix and benchmark. Validation: plain and KOKKOS LAMMPS, 1 and 4 ranks, 1-3 interaction layers,
-   periodic and open structures, with and without unit conversion, interfaces built directly and loaded from a
-   save, each available kernel. Benchmark: plain and KOKKOS LAMMPS at about 120 and 6000 atoms, with 0, 1 and 3
-   per-atom outputs, with the PyTorch kernels and HIPPYNN's automatic choice:
+3. Validation matrix: plain and KOKKOS LAMMPS, 1 and 4 ranks, 1-3 interaction layers, periodic and open
+   structures, with and without unit conversion, interfaces built directly and loaded from a save, each available
+   kernel:
 
        HIPPYNN=$PWD DEVICE=cuda RANKS="1 4" MPIRUN="mpirun -np" ./validation/mliap/run_matrix.sh
 
-   Under Slurm, set `MPIRUN="srun -n"`. The script writes `results-cuda-<time>.jsonl` and
-   `bench-cuda-<time>.jsonl`, prints a count of each validation status, keeps the full output of each failed
-   case in `results-cuda-<time>-logs/`, and exits 1 if any validation case failed or crashed, or a benchmark
-   crashed. Check the scripts on a CPU first (`DEVICE=cpu`) before using a GPU allocation; `BENCH=0` skips the
-   benchmark.
+   Under Slurm, set `MPIRUN="srun -n"`. The script writes `results-cuda-<time>.jsonl`, prints a count of each
+   status, keeps the full output of each failed case in `results-cuda-<time>-logs/`, and exits 1 if any case
+   failed or crashed. Check the scripts on a CPU first (`DEVICE=cpu`) before using a GPU allocation.
+
+4. Benchmark, on one rank, against upstream HIPPYNN (lanl/hippynn development) in its own checkout:
+
+       git worktree add ../hippynn-upstream origin/development   # origin: lanl/hippynn
+       UPSTREAM=$PWD/../hippynn-upstream MODIFIED=$PWD DEVICE=cuda ./validation/mliap/run_benchmarks.sh
+
+   For each kernel choice (`KERNELS`, default PyTorch's and HIPPYNN's automatic choice), LAMMPS mode
+   (`LAMMPS_MODES`) and size (`ATOMS`, default 120, 6000 and 48000 atoms), it runs upstream with no per-atom
+   outputs, then this branch with 0, 1 and 3, one process each. It writes `bench-cuda-<time>.jsonl`, then
+   `compare_benchmarks.py` prints a table and exits 1 if the variants of a setting computed different things.
 
 ## Reading The Results
 
@@ -63,14 +70,22 @@ Keep the `.jsonl` file, along with the LAMMPS version, the PyTorch version and t
 ## Reading The Benchmark
 
 The benchmark is separate from the validation: no checks and no callback run, so the timed steps are what
-production runs. After warm-up steps, the device is synchronized only before and after the timed steps.
-`ms_per_step` is the wall time per step, `hippynn_ms_per_step` the part spent in HIPPYNN's `compute_forces`
-(which ends with the energy's transfer to LAMMPS, so it covers its device work) and `lammps_ms_per_step` the rest,
-including LAMMPS's own synchronizations, which torch can't see.
+production runs. Every variant evaluates the same calculation: the same seeded model (`model_hash`), built on the
+CPU, saved and loaded as LAMMPS loads a model file (upstream moves a model to its device only when loading it), in
+float32 without unit conversion, on the same structure with the same kernels and LAMMPS commands.
+`compare_benchmarks.py` checks the hash, the active kernels, the precision, the LAMMPS version, one force evaluation
+per step and the potential energy after warm-up and after the timed steps (`pe_start`, `pe_end`).
+
+After warm-up steps, `REPEATS` blocks of `STEPS` steps are timed, with the device synchronized only before and after
+each block. `ms_per_step` lists each block's wall time per step, and `hippynn_ms_per_step` the part spent in
+HIPPYNN's `compute_forces` (which ends with the energy's transfer to LAMMPS, so it covers its device work); the rest,
+including LAMMPS's own synchronizations, which torch can't see, is LAMMPS's. The table shows their medians and each
+variant's ratio to upstream.
 
 `torch_syncs` counts, over one extra step, the torch operations that make the host wait for the GPU, and copies to
 the GPU, by origin: `interface` (HIPPYNN's LAMMPS interface) or `model` (the rest of HIPPYNN). On CUDA and ROCm,
 `cuda_sync_warnings` is PyTorch's own count over the same step. The counts should be the same for 0, 1 and 3
-per-atom outputs. Known remaining synchronizations: the energy reported to LAMMPS (interface; plain LAMMPS also
+per-atom outputs. Upstream also keeps the local-atom count on the GPU and reads it back, which shows as interface scalar
+reads. Known remaining synchronizations: the energy reported to LAMMPS (interface; plain LAMMPS also
 copies energies and forces to the host), HIPPYNN's padding indexer (`nonzero`, model) and its check for distances
 under the sensitivity range (one per interaction layer, model).
