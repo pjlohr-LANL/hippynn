@@ -168,6 +168,12 @@ def test_mliap_forces_are_the_energy_gradient_in_lammps_units(distance_unit, ene
         assert data.f[atom, axis] == pytest.approx(-derivative, rel=1e-6)
 
 
+@pytest.mark.parametrize("distance_unit", [0.0, -10.0, float("nan")])
+def test_mliap_rejects_a_distance_unit_that_is_not_positive_and_finite(distance_unit):
+    with pytest.raises(ValueError, match="distance_unit must be a positive, finite number"):
+        MLIAPInterface(energy_node(), ELEMENTS, distance_unit=distance_unit)
+
+
 @ignore_sensitivity_warning
 def test_mliap_converts_the_cutoff_of_an_interface_saved_in_model_units():
     unified = MLIAPInterface(energy_node(), ELEMENTS, distance_unit=10.0)

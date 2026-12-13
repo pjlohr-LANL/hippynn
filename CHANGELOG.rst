@@ -126,6 +126,7 @@ Bug Fixes:
 - ``MLIAPInterface`` multiplied LAMMPS distances by ``distance_unit`` instead of dividing them, and kept the
   cutoff in model units, so forces disagreed with the energy by a factor of ``distance_unit`` squared. Interfaces
   saved by earlier versions with a ``distance_unit`` have their cutoff converted when loaded, with a warning.
+  A ``distance_unit`` that isn't positive and finite is rejected.
 - ``MLIAPInterface`` constructed directly in Python with a GPU ``model_device`` failed on its first step,
   because only loading an interface moved its model to ``model_device``. Saving an interface also moved its model,
   and so the model it was built from, to the CPU, so the interface failed on its next step.

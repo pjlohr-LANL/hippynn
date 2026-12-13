@@ -3,6 +3,7 @@ Interface for creating LAMMPS MLIAP Unified models.
 """
 # builtins
 import copy
+import math
 import warnings
 
 # base requirements
@@ -66,6 +67,11 @@ class MLIAPInterface(MLIAPUnified):
             step's energies, forces and ``atom_property_values`` are set. The callback isn't saved when the interface
             is pickled.
         """
+        if distance_unit is not None and not (math.isfinite(distance_unit) and distance_unit > 0):
+            raise ValueError(
+                f"distance_unit must be a positive, finite number, the model's distance unit in LAMMPS distance "
+                f"units (e.g. 10 for a model in nm and LAMMPS in Angstrom), not {distance_unit!r}."
+            )
         super().__init__()
         if settings.PYTORCH_GPU_MEM_FRAC < 1.0:
             torch.cuda.set_per_process_memory_fraction(settings.PYTORCH_GPU_MEM_FRAC)
