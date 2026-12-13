@@ -23,15 +23,18 @@ Run these on a GPU node, from the checkout:
 
        python validation/mliap/probe_device.py $PWD cuda
 
-3. Validation matrix. Plain and KOKKOS LAMMPS, 1 and 4 ranks, 1-3 interaction layers, periodic and open
-   structures, with and without unit conversion, interfaces built directly and loaded from a save, each
-   available kernel, plus a sync count and step timing at about 120 and 6000 atoms:
+3. Validation matrix and benchmark. Validation: plain and KOKKOS LAMMPS, 1 and 4 ranks, 1-3 interaction layers,
+   periodic and open structures, with and without unit conversion, interfaces built directly and loaded from a
+   save, each available kernel. Benchmark: plain and KOKKOS LAMMPS at about 120 and 6000 atoms, with 0, 1 and 3
+   per-atom outputs, with the PyTorch kernels and HIPPYNN's automatic choice:
 
        HIPPYNN=$PWD DEVICE=cuda RANKS="1 4" MPIRUN="mpirun -np" ./validation/mliap/run_matrix.sh
 
-   Under Slurm, set `MPIRUN="srun -n"`. The script writes `results-cuda-<time>.jsonl`, prints a count of each
-   status, keeps the full output of each failed case in `results-cuda-<time>-logs/`, and exits 1 if any case
-   failed or crashed. Check the scripts on a CPU first (`DEVICE=cpu`) before using a GPU allocation.
+   Under Slurm, set `MPIRUN="srun -n"`. The script writes `results-cuda-<time>.jsonl` and
+   `bench-cuda-<time>.jsonl`, prints a count of each validation status, keeps the full output of each failed
+   case in `results-cuda-<time>-logs/`, and exits 1 if any validation case failed or crashed, or a benchmark
+   crashed. Check the scripts on a CPU first (`DEVICE=cpu`) before using a GPU allocation; `BENCH=0` skips the
+   benchmark.
 
 ## Reading The Results
 
@@ -47,3 +50,18 @@ LAMMPS applying the pair forces centred on ghost atoms, which some LAMMPS versio
 before attributing it; it may belong to the held ghost-neighbor work.
 
 Keep the `.jsonl` file, along with the LAMMPS version, the PyTorch version and the GPU model.
+
+## Reading The Benchmark
+
+The benchmark is separate from the validation: no checks and no callback run, so the timed steps are what
+production runs. After warm-up steps, the device is synchronized only before and after the timed steps.
+`ms_per_step` is the wall time per step, `hippynn_ms_per_step` the part spent in HIPPYNN's `compute_forces`
+(which ends with the energy's transfer to LAMMPS, so it covers its device work) and `lammps_ms_per_step` the rest,
+including LAMMPS's own synchronizations, which torch can't see.
+
+`torch_syncs` counts, over one extra step, the torch operations that make the host wait for the GPU, and copies to
+the GPU, by origin: `interface` (HIPPYNN's LAMMPS interface) or `model` (the rest of HIPPYNN). On CUDA and ROCm,
+`cuda_sync_warnings` is PyTorch's own count over the same step. The counts should be the same for 0, 1 and 3
+per-atom outputs. Known remaining synchronizations: the energy reported to LAMMPS (interface; plain LAMMPS also
+copies energies and forces to the host), HIPPYNN's padding indexer (`nonzero`, model) and its check for distances
+under the sensitivity range (one per interaction layer, model).
