@@ -103,6 +103,8 @@ New Features:
 Improvements:
 -------------
 
+- ``MLIAPInterface`` keeps the number of local atoms on the CPU, which saves a transfer to the model's
+  device and a synchronization each step, and one synchronization for each atom property.
 - Adjust the Database loader so that data is immediately transformed into
   PyTorch Tensors, rather than performing this transformation as part of 
   creating the data splits. 

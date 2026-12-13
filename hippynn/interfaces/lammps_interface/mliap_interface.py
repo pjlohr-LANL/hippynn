@@ -214,9 +214,10 @@ class MLIAPInterface(MLIAPUnified):
         self.atom_property_values = {}  # No values from an earlier step survive an empty or failed evaluation.
 
         # If there are no local atoms, do nothing
-        nlocal = self.as_tensor(data.nlistatoms)
-        if nlocal.item() <= 0:
+        if data.nlistatoms <= 0:
             return
+        # On the CPU: the graph only slices with it, and a device scalar would sync once per slice.
+        nlocal = torch.as_tensor(data.nlistatoms, device="cpu")
 
         self.mliap_data = data  # hook data onto the (persistent) object for, e.g., comms hooks. This is needed!
         try:
