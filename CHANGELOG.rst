@@ -123,6 +123,9 @@ Bug Fixes:
 - ``MLIAPInterface`` with KOKKOS moved the LAMMPS data to the model's device and wrote energies and forces
   there, so a model on a different device than the LAMMPS data lost its atom energies. After an error,
   it also kept its reference to the LAMMPS data, which then failed to pickle.
+- ``MLIAPInterface`` multiplied LAMMPS distances by ``distance_unit`` instead of dividing them, and kept the
+  cutoff in model units, so forces disagreed with the energy by a factor of ``distance_unit`` squared. Interfaces
+  saved by earlier versions with a ``distance_unit`` have their cutoff converted when loaded, with a warning.
 - ``LocalChargeEnergy`` used its linear layers for the quadratic term; it now uses ``layers_quad``.
 - ``ChEQNode`` warned about periodic boundaries when none were present, and not when they were.
 - Fixed dtype bug in ``OneHotSpecies`` species indexing.

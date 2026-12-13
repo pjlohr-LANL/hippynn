@@ -50,7 +50,8 @@ class MLIAPInterface(MLIAPUnified):
         :param energy_unit: If present, multiply the result by the given energy units.
             If your model was trained in Hartree and your lammps script will operate in eV,
             use energy_unit = ase.units.Ha = 27.211386024367243
-        :param distance_unit: If present, multi input distances by this much as well as dividing into output forces.
+        :param distance_unit: If present, the model's distance unit in LAMMPS distance units. LAMMPS distances
+            are divided by it, forces are divided by it, and the model's cutoff (``rcutfac``) is multiplied by it.
             If your model was trained to accept nm as input and lammps uses Angstroms,
             use distance_unit = ase.units.nm = 10.
         :param atom_properties: optional dictionary of names to per-atom nodes of the model, such as atom charges.
@@ -77,6 +78,9 @@ class MLIAPInterface(MLIAPUnified):
 
         # Build the calculator
         self.rcutfac, self.species_set, self.graph = setup_LAMMPS_graph(energy_node, atom_properties)
+        if distance_unit is not None:
+            self.rcutfac *= distance_unit  # LAMMPS takes the cutoff in its own distance units.
+        self.rcutfac_in_lammps_units = True
         self.nparams = sum(p.nelement() for p in self.graph.parameters())
         self.compute_dtype = compute_dtype
         self.graph.to(compute_dtype)
@@ -224,7 +228,7 @@ class MLIAPInterface(MLIAPUnified):
                 rij = self.empty_tensor([0, 3]).type(self.compute_dtype)
 
             if self.distance_unit is not None:
-                rij = self.distance_unit * rij
+                rij = rij / self.distance_unit
 
             # note your sign for rij might need to be +1 or -1, depending on how your implementation works
             inputs = [z_vals, pair_i, pair_j, -rij, nlocal]
@@ -302,6 +306,14 @@ class MLIAPInterface(MLIAPUnified):
             self.atom_property_names = ()
             self.atom_property_callback = None
             self.atom_property_values = {}
+        if self.distance_unit is not None and not getattr(self, "rcutfac_in_lammps_units", False):
+            warnings.warn(
+                "This MLIAPInterface was saved by a HIPPYNN version that scaled distances by distance_unit in the "
+                "wrong direction and kept the cutoff in model units. Its cutoff is now converted to LAMMPS units, "
+                "and its results differ from that version's."
+            )
+            self.rcutfac *= self.distance_unit
+        self.rcutfac_in_lammps_units = True
 
         self.species_set = self.species_set.to(self.model_device)
         self.graph.to(self.model_device)
