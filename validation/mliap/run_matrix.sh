@@ -11,6 +11,7 @@
 #
 # Pass 1 uses the PyTorch kernels everywhere. Pass 2 repeats the single-rank periodic cases once per available
 # custom-kernel implementation. Pass 3 counts synchronizations and times steps at two sizes (GPU only).
+# Exits 1 if any case fails or crashes; their full output stays in results-<device>-<time>-logs/.
 set -u
 HIPPYNN=${HIPPYNN:?set HIPPYNN to the hippynn checkout}
 DEVICE=${DEVICE:-cuda}
@@ -20,14 +21,29 @@ PYTHON=${PYTHON:-python}
 MPIRUN=${MPIRUN:-"mpirun -np"}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT="results-${DEVICE}-$(date +%Y%m%d-%H%M%S).jsonl"
+LOGS="${OUT%.jsonl}-logs"  # the full output of each case that fails or crashes
+mkdir -p "$LOGS"
+case_number=0
 
 run() {  # run <ranks> <kernels> <args...>
     local n=$1 kernels=$2; shift 2
-    local launcher=()
+    case_number=$((case_number + 1))
+    local log="$LOGS/case-$case_number.log" launcher=() code line
     [ "$n" -gt 1 ] && launcher=($MPIRUN "$n")
+    echo "ranks=$n HIPPYNN_USE_CUSTOM_KERNELS=$kernels validate_mliap.py --device $DEVICE $*" > "$log"
     HIPPYNN_USE_CUSTOM_KERNELS=$kernels ${launcher[@]+"${launcher[@]}"} $PYTHON "$HERE/validate_mliap.py" \
-        --hippynn "$HIPPYNN" --device "$DEVICE" "$@" 2>/dev/null | grep '^{' \
-        || echo "{\"status\": \"CRASH\", \"case\": \"ranks=$n kernels=$kernels $*\"}"
+        --hippynn "$HIPPYNN" --device "$DEVICE" "$@" >> "$log" 2>&1
+    code=$?
+    line=$(grep '^{' "$log" | tail -1)
+    if [ -z "$line" ]; then
+        echo "{\"status\": \"CRASH\", \"exit\": $code, \"log\": \"$log\", \"case\": \"ranks=$n kernels=$kernels $*\"}"
+    elif [ "$code" -eq 0 ]; then
+        echo "$line"
+        rm -f "$log"
+    else  # A case that printed PASS and then failed to exit cleanly is a crash.
+        line=${line/\"status\": \"PASS\"/\"status\": \"CRASH\"}
+        echo "${line%\}}, \"exit\": $code, \"log\": \"$log\"}"
+    fi
 }
 
 {
@@ -53,3 +69,8 @@ fi
 
 echo "--- $OUT"
 grep -o '"status": "[A-Z]*"' "$OUT" | sort | uniq -c
+rmdir "$LOGS" 2>/dev/null  # only if no case failed
+if grep -q -e '"status": "FAIL"' -e '"status": "CRASH"' "$OUT"; then
+    echo "Logs of the failed cases: $LOGS"
+    exit 1
+fi

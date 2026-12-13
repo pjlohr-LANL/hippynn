@@ -29,17 +29,21 @@ Run these on a GPU node, from the checkout:
 
        HIPPYNN=$PWD DEVICE=cuda RANKS="1 4" MPIRUN="mpirun -np" ./validation/mliap/run_matrix.sh
 
-   Under Slurm, set `MPIRUN="srun -n"`. The script writes `results-cuda-<time>.jsonl` and prints a count
-   of each status.
+   Under Slurm, set `MPIRUN="srun -n"`. The script writes `results-cuda-<time>.jsonl`, prints a count of each
+   status, keeps the full output of each failed case in `results-cuda-<time>-logs/`, and exits 1 if any case
+   failed or crashed. Check the scripts on a CPU first (`DEVICE=cpu`) before using a GPU allocation.
 
 ## Reading The Results
 
-Each line is one case with `PASS`, `FAIL` or `CRASH`, the errors against HIPPYNN's own predictions,
-`data_device` (for KOKKOS on a GPU it must be `["cuda"]`), the memory check, `syncs_per_step` and
-`ms_per_step`. To rerun a `CRASH` case with its output visible, run its `validate_mliap.py` command directly.
+Each line is one case with `PASS`, `FAIL` or `CRASH` and its errors. A case fails on any nonfinite value; any
+mismatch with HIPPYNN's own energy, forces or per-atom outputs (as the callback received them); a periodic
+structure without interacting pairs across its boundaries; 4 ranks of which none is without local atoms; or, on
+any rank, a callback missing for an evaluation with local atoms, a requested custom kernel that didn't run,
+KOKKOS data that isn't on the GPU, or GPU memory that changes over repeated evaluations. `per_rank` holds each
+rank's record, with `syncs_per_step` and `ms_per_step`.
 
-A failure with `"ghost_neighbor_list": true` is plain ML-IAP with a multilayer model and ghost atoms. Those
-forces depend on LAMMPS applying the pair forces centred on ghost atoms, so such a failure belongs to the
-held ghost-neighbor work, not to this branch.
+`"ghost_neighbor_list": true` marks plain ML-IAP with a multilayer model and ghost atoms. Its forces depend on
+LAMMPS applying the pair forces centred on ghost atoms, which some LAMMPS versions skip. Investigate a failure there
+before attributing it; it may belong to the held ghost-neighbor work.
 
 Keep the `.jsonl` file, along with the LAMMPS version, the PyTorch version and the GPU model.
