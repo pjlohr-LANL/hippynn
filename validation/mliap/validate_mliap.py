@@ -133,7 +133,7 @@ kokkos = args.lammps == "kokkos"
 cmdargs = ["-log", "none", "-screen", "none", "-nocite"]
 if kokkos:
     cmdargs += ["-k", "on", *(["g", "1"] if gpu else ["t", "1"]), "-sf", "kk",
-                "-pk", "kokkos", "neigh", "half", "newton", "on"]
+                "-pk", "kokkos", "neigh", "half", "newton", "on", *(["gpu/aware", "off"] if gpu else [])]
 lmp = lammps(cmdargs=cmdargs, comm=comm) if comm else lammps(cmdargs=cmdargs)
 (mliap.activate_mliappy_kokkos if kokkos else mliap.activate_mliappy)(lmp)
 (mliap.load_unified_kokkos if kokkos else mliap.load_unified)(unified)
