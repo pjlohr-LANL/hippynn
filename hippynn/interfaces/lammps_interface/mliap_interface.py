@@ -293,9 +293,22 @@ class MLIAPInterface(MLIAPUnified):
     def __getstate__(self):
         state = self.__dict__.copy()
         # Save CPU copies, so the file loads without the model device and this interface and its model stay put.
-        # The memo keeps comm hooks, which refer back to this interface, from copying it.
         state["species_set"] = self.species_set.cpu()
-        state["graph"] = copy.deepcopy(self.graph, {id(self): self}).cpu()
+        # Seeding the memo with CPU copies of the tensors keeps the copy from duplicating them on their device.
+        # The comm hooks refer back to this interface, which the copy must not copy.
+        memo = {id(self): self}
+        for parameter in self.graph.parameters():
+            memo[id(parameter)] = torch.nn.Parameter(parameter.detach().cpu(), requires_grad=parameter.requires_grad)
+        for buffer in self.graph.buffers():
+            memo[id(buffer)] = buffer.detach().cpu()
+        graph = copy.deepcopy(self.graph, memo).cpu()
+        # Loading installs the comm hooks anew, so the copy drops this interface's (hook ids are unique).
+        hook_ids = [handle.id for handle in self.handles]
+        for module in graph.modules():
+            for hook_id in hook_ids:
+                module._forward_pre_hooks.pop(hook_id, None)
+                module._backward_hooks.pop(hook_id, None)
+        state["graph"] = graph
         # A callback usually refers to the running LAMMPS instance, which doesn't outlive it.
         state["atom_property_callback"] = None
         state["atom_property_values"] = {}

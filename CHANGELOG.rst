@@ -130,6 +130,8 @@ Bug Fixes:
 - ``MLIAPInterface`` constructed directly in Python with a GPU ``model_device`` failed on its first step,
   because only loading an interface moved its model to ``model_device``. Saving an interface also moved its model,
   and so the model it was built from, to the CPU, so the interface failed on its next step.
+- ``MLIAPInterface`` saved after a KOKKOS run with feature exchange kept its communication hooks in the
+  saved model and installed them again once loaded, so it exchanged features twice per interaction layer.
 - ``LocalChargeEnergy`` used its linear layers for the quadratic term; it now uses ``layers_quad``.
 - ``ChEQNode`` warned about periodic boundaries when none were present, and not when they were.
 - Fixed dtype bug in ``OneHotSpecies`` species indexing.

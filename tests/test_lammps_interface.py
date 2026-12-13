@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 import torch
 
+import hippynn
+
 try:
     import lammps.mliap.mliap_unified_abc
 except (ImportError, OSError) as error:  # OSError: lammps.mliap could not locate the python shared library.
@@ -120,6 +122,32 @@ class KokkosStandInData:
 KokkosStandInData.__module__ = "mliap_unified_couple_kokkos"
 
 
+class ExchangingKokkosStandInData(KokkosStandInData):
+    """KOKKOS data that offers LAMMPS' feature exchange, recording each exchange. One rank: nothing to exchange."""
+
+    def __init__(self):
+        super().__init__()
+        self.exchanges = []
+
+    def forward_exchange(self, local_features, ghost_features, n_features):
+        self.exchanges.append("forward")
+
+    def reverse_exchange(self, local_gradients, ghost_gradients, n_features):
+        self.exchanges.append("reverse")
+
+
+ExchangingKokkosStandInData.__module__ = "mliap_unified_couple_kokkos"
+
+
+def keep_output(module, inputs, output):
+    """A user's forward hook, which saving and loading must keep."""
+
+
+def second_interaction_layer(unified):
+    (network,) = [module for module in unified.graph.modules() if isinstance(module, hippynn.networks.hipnn.Hipnn)]
+    return network.interaction_layers[1]
+
+
 def unpickled(unified):
     """The interface as LAMMPS loads it, from a pickle."""
     buffer = io.BytesIO()
@@ -199,6 +227,26 @@ def test_mliap_releases_the_lammps_data_after_an_error():
     assert unified.mliap_data is None
     unified.graph = MLIAPInterface(energy_node(), ELEMENTS).graph
     unpickled(unified)  # The LAMMPS data would make this fail.
+
+
+@ignore_sensitivity_warning
+def test_mliap_exchanges_features_once_per_layer_after_saving_and_loading():
+    def exchanges(interface):
+        data = ExchangingKokkosStandInData()
+        interface.compute_forces(data)
+        return sorted(data.exchanges)
+
+    # Two interaction layers: the features entering the second one are exchanged, and their gradients.
+    once = ["forward", "reverse"]
+    unified = MLIAPInterface(energy_node(), ELEMENTS)
+    layer = second_interaction_layer(unified)
+    layer.register_forward_hook(keep_output)
+    assert exchanges(unified) == once
+    loaded = unpickled(unified)
+    assert exchanges(unified) == once
+    assert exchanges(loaded) == once
+    assert exchanges(unpickled(loaded)) == once
+    assert keep_output in second_interaction_layer(unpickled(loaded))._forward_hooks.values()
 
 
 @ignore_sensitivity_warning
