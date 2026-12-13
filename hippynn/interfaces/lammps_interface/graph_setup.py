@@ -98,7 +98,7 @@ def setup_LAMMPS_graph(energy, atom_properties=None):
     grad_rij = GradientNode("grad_rij", (local_atom_energy.total_local_energy, in_pair_coord), -1)
 
     local_properties = []
-    for name, node in zip(atom_properties, property_nodes):
+    for name, node in zip(atom_properties, property_nodes, strict=True):
         try:
             node = index_type_coercion(node, IdxType.Atoms)
         except ValueError:

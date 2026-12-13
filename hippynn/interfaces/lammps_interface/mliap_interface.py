@@ -285,7 +285,7 @@ class MLIAPInterface(MLIAPUnified):
                     data.update_pair_forces_gpu(fij)
 
         self.atom_property_values = {
-            name: value.detach() for name, value in zip(self.atom_property_names, property_values)
+            name: value.detach() for name, value in zip(self.atom_property_names, property_values, strict=True)
         }
         if self.atom_property_callback is not None and self.atom_property_values:
             self.atom_property_callback(self.atom_property_values, data)
