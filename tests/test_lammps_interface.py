@@ -250,6 +250,21 @@ def test_mliap_exchanges_features_once_per_layer_after_saving_and_loading():
 
 
 @ignore_sensitivity_warning
+@pytest.mark.parametrize("ntotal", [0, 3])
+def test_mliap_exchanges_features_without_local_atoms(ntotal):
+    unified = MLIAPInterface(energy_node(), ELEMENTS)
+    data = ExchangingKokkosStandInData()
+    data.nlistatoms = data.npairs = 0
+    data.ntotal = ntotal
+    if ntotal == 0:
+        del data.elems  # LAMMPS cannot expose the array on a rank with no atoms at all.
+    unified.compute_forces(data)
+    assert data.exchanges == ["forward", "reverse"]
+    assert data.energy == 0
+    assert not data.pair_forces
+
+
+@ignore_sensitivity_warning
 def test_mliap_uses_and_casts_the_parameters_of_the_model_it_is_given():
     energy = energy_node()
     model = GraphModule([energy.find_unique_relative(inputs.SpeciesNode),
@@ -326,9 +341,10 @@ def test_mliap_reports_multiple_channels_in_local_atom_order():
     np.testing.assert_allclose(with_outputs.eatoms, plain.eatoms)
     np.testing.assert_allclose(with_outputs.f, plain.f)
 
-    # A step without local atoms computes nothing and must not report the last step's values.
+    # A step without local atoms contributes zero energy and clears the last step's values.
     with_outputs.nlistatoms = 0
     unified.compute_forces(with_outputs)
+    assert with_outputs.energy == 0
     assert unified.atom_property_values == {} and len(received) == 1
 
 
@@ -401,7 +417,8 @@ def test_mliap_runs_in_lammps():
 
         energy = energy_node()
         mliap.activate_mliappy(lmp)
-        mliap.load_unified(MLIAPInterface(energy, ELEMENTS))
+        unified = MLIAPInterface(energy, ELEMENTS)
+        mliap.load_unified(unified)
         lmp.commands_list(
             [
                 "units metal",
@@ -422,5 +439,12 @@ def test_mliap_runs_in_lammps():
         assert lmp.get_thermo("pe") == pytest.approx(expected_energy, abs=1e-5)
         forces = np.array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)
         np.testing.assert_allclose(forces, expected_forces, atol=1e-5)
+        live_interface = unified.interface
+        assert live_interface is not None
+        loaded = unpickled(unified)
+        assert loaded.interface is None
+        assert unified.interface is live_interface
+        lmp.command("run 0")
+        assert lmp.get_thermo("pe") == pytest.approx(expected_energy, abs=1e-5)
     finally:
         lmp.close()

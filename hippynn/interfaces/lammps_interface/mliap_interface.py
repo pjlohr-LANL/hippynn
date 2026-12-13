@@ -213,8 +213,10 @@ class MLIAPInterface(MLIAPUnified):
         """
         self.atom_property_values = {}  # No values from an earlier step survive an empty or failed evaluation.
 
-        # If there are no local atoms, do nothing
-        if data.nlistatoms <= 0:
+        has_local_atoms = data.nlistatoms > 0
+        # Even ranks that own no atoms must exchange features and gradients for their ghosts.
+        if not has_local_atoms and not (settings.COMM_FEATURES_LAMMPS and hasattr(data, "forward_exchange")):
+            data.energy = 0.0
             return
         # On the CPU: the graph only slices with it, and a device scalar would sync once per slice.
         nlocal = torch.as_tensor(data.nlistatoms, device="cpu")
@@ -224,9 +226,14 @@ class MLIAPInterface(MLIAPUnified):
             self.perform_setup()
 
             # LAMMPS data may live on a different device than the model; results are written back to its device.
-            elems = torch.as_tensor(data.elems)
-            species_index = elems.to(device=self.model_device, dtype=torch.int64).reshape(1, data.ntotal)
-            z_vals = self.species_set[species_index + 1]
+            elems = torch.as_tensor(data.elems) if data.ntotal > 0 else None
+            if elems is None:
+                # The graph's padding indexer expects a species slot. Species zero is masked
+                # out before interaction layers, so communication still gets zero atom rows.
+                z_vals = self.species_set.new_zeros((1, 1))
+            else:
+                species_index = elems.to(device=self.model_device, dtype=torch.int64).reshape(1, data.ntotal)
+                z_vals = self.species_set[species_index + 1]
             npairs = data.npairs
 
             if npairs > 0:
@@ -246,6 +253,10 @@ class MLIAPInterface(MLIAPUnified):
             atom_energy, total_energy, fij, *property_values = self.graph(*inputs)
         finally:
             self.mliap_data = None  # unhook data, see hooking above, also on errors.
+
+        if not has_local_atoms and not npairs:
+            data.energy = 0.0
+            return
 
         # convert units
         if self.energy_unit is not None:
@@ -277,13 +288,17 @@ class MLIAPInterface(MLIAPUnified):
                 data.update_pair_forces(fij)
         else:
             # view to data.eatoms using pytorch, and write into the view.
-            eatoms = torch.as_tensor(data.eatoms, device=return_device)
-            eatoms.copy_(atom_energy)
+            if has_local_atoms:
+                eatoms = torch.as_tensor(data.eatoms, device=return_device)
+                eatoms.copy_(atom_energy)
             if npairs > 0:
                 if return_device.type == "cpu":
                     data.update_pair_forces_cpu(fij)
                 else:
                     data.update_pair_forces_gpu(fij)
+
+        if not has_local_atoms:
+            return
 
         self.atom_property_values = {
             name: value.detach() for name, value in zip(self.atom_property_names, property_values, strict=True)
@@ -293,6 +308,8 @@ class MLIAPInterface(MLIAPUnified):
 
     def __getstate__(self):
         state = self.__dict__.copy()
+        # LAMMPS attaches a live Cython object here and supplies a new one when it loads the model.
+        state["interface"] = None
         # Save CPU copies, so the file loads without the model device and this interface and its model stay put.
         state["species_set"] = self.species_set.cpu()
         # Seeding the memo with CPU copies of the tensors keeps the copy from duplicating them on their device.

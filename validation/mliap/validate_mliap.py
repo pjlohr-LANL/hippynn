@@ -99,7 +99,8 @@ last_callback = {}
 def instrumented(data):
     seen["evaluations"] += 1
     seen["with_local_atoms"] += data.nlistatoms > 0
-    seen["data_device"].add(torch.as_tensor(data.elems).device.type)
+    if data.ntotal > 0:
+        seen["data_device"].add(torch.as_tensor(data.elems).device.type)
     compute_forces(data)
 
 
@@ -206,7 +207,7 @@ if rank == 0:
         errors.extend(f"{where}: {e}" for e in r["callback_errors"][:3])
         if r["with_local_atoms"] and not r["kernel_calls"]:
             errors.append(f"{where}: custom_kernels.envsum never ran")
-        if kokkos and gpu and r["data_device"] != ["cuda"]:
+        if kokkos and gpu and (r["data_device"] or r["with_local_atoms"]) and r["data_device"] != ["cuda"]:
             errors.append(f"{where}: KOKKOS data was on {r['data_device']}, not the GPU")
         memory = r.get("memory")
         if memory and memory["after"] != memory["before"]:
