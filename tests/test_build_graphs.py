@@ -9,10 +9,9 @@ from conftest import ignore_cusp_warning, ignore_relocation, ignore_weights_only
 
 def skip_if_no_lammps(func):
     try:
-        import lammps
-    except ImportError:  # missing lammps doesn't raise ImportError per se.  ModuleNotFoundError.
-        # Something went wrong importing!
-        wrapper = pytest.mark.skip(reason="lammps is not installed")
+        import lammps.mliap
+    except (ImportError, OSError):  # OSError: lammps.mliap could not locate the python shared library.
+        wrapper = pytest.mark.skip(reason="lammps.mliap is not importable")
     else:
         # Importing
         wrapper = lambda f: f
