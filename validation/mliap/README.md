@@ -60,9 +60,11 @@ local atoms and, on a GPU, memory before and after the repeated evaluations.
 LAMMPS applying the pair forces centred on ghost atoms, which some LAMMPS versions skip. Investigate a failure there
 before attributing it; it may belong to the held ghost-neighbor work.
 
-Reference run on a CPU (LAMMPS 30Sep2026, KOKKOS Serial, `RANKS=1`, PyTorch, numba and sparse kernels): 60
-cases, 48 `PASS` and 12 `FAIL`. All 12 are plain periodic multilayer cases with `"ghost_neighbor_list": true`, and
-only their forces are off. An independent run that applied ALF's ghost-pair correction to such a case brought the
+Reference runs on a CPU (LAMMPS 30Sep2026, KOKKOS Serial, PyTorch, numba and sparse kernels). `RANKS=1`: 60
+cases, 48 `PASS` and 12 `FAIL`, all 12 plain periodic multilayer cases with `"ghost_neighbor_list": true`, with only
+their forces off. `RANKS=4` (Open MPI): every KOKKOS case passes, with two of the four ranks without local atoms;
+the 16 failures are the plain multilayer cases, periodic and open (the ranks give an open structure ghost atoms),
+all with `"ghost_neighbor_list": true` and only their forces off. An independent run that applied ALF's ghost-pair correction to such a case brought the
 largest force error from 1.36e-2 to 8.06e-6 eV/Å. Any other failure on a GPU is new.
 
 Keep the `.jsonl` file, along with the LAMMPS version, the PyTorch version and the GPU model.
