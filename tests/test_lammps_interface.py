@@ -96,16 +96,17 @@ class StandInData:
 
 
 class KokkosStandInData:
-    """What the KOKKOS ``MLIAPData`` gives the interface when LAMMPS keeps its data on the CPU (e.g. KOKKOS OpenMP)."""
+    """What the KOKKOS ``MLIAPData`` gives the interface, with LAMMPS' data on ``device``: the CPU for KOKKOS OpenMP."""
 
-    def __init__(self):
+    def __init__(self, device="cpu"):
         pair_i, pair_j, rij = water_pairs()
         self.ntotal = self.nlistatoms = 3
-        self.elems = torch.tensor(WATER_ELEMS, dtype=torch.int32)
-        self.pair_i, self.pair_j, self.rij = torch.tensor(pair_i), torch.tensor(pair_j), torch.tensor(rij)
+        self.elems = torch.tensor(WATER_ELEMS, dtype=torch.int32, device=device)
+        self.pair_i, self.pair_j = torch.tensor(pair_i, device=device), torch.tensor(pair_j, device=device)
+        self.rij = torch.tensor(rij, device=device)
         self.npairs = len(pair_i)
-        self.eatoms = torch.zeros(3, dtype=torch.float64)
-        self.f = torch.zeros(3, 3, dtype=torch.float64)
+        self.eatoms = torch.zeros(3, dtype=torch.float64, device=device)
+        self.f = torch.zeros(3, 3, dtype=torch.float64, device=device)
         self.energy = None
         self.pair_forces = []
 
@@ -195,16 +196,43 @@ def test_mliap_releases_the_lammps_data_after_an_error():
 
 
 @ignore_sensitivity_warning
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device for the model")
-def test_mliap_writes_kokkos_results_to_the_device_of_the_lammps_data():
+def test_mliap_uses_and_casts_the_parameters_of_the_model_it_is_given():
     energy = energy_node()
-    unified = unpickled(MLIAPInterface(energy, ELEMENTS, model_device=torch.device("cuda")))
-    data = KokkosStandInData()
-    unified.compute_forces(data)
+    model = GraphModule([energy.find_unique_relative(inputs.SpeciesNode),
+                         energy.find_unique_relative(inputs.PositionsNode)], [energy])
+    model_parameters = {id(p) for p in model.parameters()}
+    unified = MLIAPInterface(energy, ELEMENTS, compute_dtype=torch.float64)
+    parameters = list(unified.graph.parameters())
+    assert {id(p) for p in parameters} == model_parameters
+    assert {p.dtype for p in parameters if p.is_floating_point()} == {torch.float64}
+
+
+@ignore_sensitivity_warning
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device for the model")
+@pytest.mark.parametrize("lammps_data", ["cpu", "kokkos-cpu", "kokkos-cuda"])
+def test_mliap_runs_on_its_model_device_when_built_directly_and_after_saving(lammps_data):
+    energy = energy_node()
     expected_energy, _ = predict(energy)
-    assert data.energy == pytest.approx(expected_energy, abs=1e-4)
-    assert float(data.eatoms.sum()) == pytest.approx(expected_energy, abs=1e-4)
-    assert data.pair_forces == [("cpu", "cpu")]
+    unified = MLIAPInterface(energy, ELEMENTS, model_device=torch.device("cuda"))
+
+    def check(interface):
+        if lammps_data == "cpu":
+            data = StandInData()
+        else:
+            data = KokkosStandInData(lammps_data.removeprefix("kokkos-"))
+        interface.compute_forces(data)
+        assert data.energy == pytest.approx(expected_energy, abs=1e-4)
+        if lammps_data != "cpu":
+            # Results stay on the device of the LAMMPS data.
+            assert float(data.eatoms.sum()) == pytest.approx(expected_energy, abs=1e-4)
+            expected_path = ("gpu", "cuda") if lammps_data == "kokkos-cuda" else ("cpu", "cpu")
+            assert data.pair_forces == [expected_path]
+
+    check(unified)
+    loaded = unpickled(unified)
+    assert {p.device.type for p in unified.graph.parameters()} == {"cuda"}  # Saving moved nothing.
+    check(unified)
+    check(loaded)
 
 
 

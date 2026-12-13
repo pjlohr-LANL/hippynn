@@ -2,6 +2,7 @@
 Interface for creating LAMMPS MLIAP Unified models.
 """
 # builtins
+import copy
 import warnings
 
 # base requirements
@@ -46,7 +47,9 @@ class MLIAPInterface(MLIAPUnified):
             in the order of the model's ``possible_species`` without the padding species 0.
             ``element_types[k]`` is the name of species ``possible_species[k + 1]``.
         :param ndescriptors: the number of descriptors to report to LAMMPS
-        :param model_device: the device to send torch data to (cpu or cuda)
+        :param model_device: the device to send torch data to (cpu or cuda). The interface uses the modules of the
+            model it is given, so constructing it moves them to ``model_device`` and casts them to ``compute_dtype``.
+            To keep the original model where it is, pass a copy of it (e.g. made with ``copy.deepcopy``).
         :param energy_unit: If present, multiply the result by the given energy units.
             If your model was trained in Hartree and your lammps script will operate in eV,
             use energy_unit = ase.units.Ha = 27.211386024367243
@@ -83,7 +86,8 @@ class MLIAPInterface(MLIAPUnified):
         self.rcutfac_in_lammps_units = True
         self.nparams = sum(p.nelement() for p in self.graph.parameters())
         self.compute_dtype = compute_dtype
-        self.graph.to(compute_dtype)
+        self.species_set = self.species_set.to(model_device)
+        self.graph.to(device=model_device, dtype=compute_dtype)
 
         self.clear_runtime_variables()
 
@@ -281,9 +285,11 @@ class MLIAPInterface(MLIAPUnified):
             self.atom_property_callback(self.atom_property_values, data)
 
     def __getstate__(self):
-        self.species_set = self.species_set.to(torch.device("cpu"))
-        self.graph.to(torch.device("cpu"))
         state = self.__dict__.copy()
+        # Save CPU copies, so the file loads without the model device and this interface and its model stay put.
+        # The memo keeps comm hooks, which refer back to this interface, from copying it.
+        state["species_set"] = self.species_set.cpu()
+        state["graph"] = copy.deepcopy(self.graph, {id(self): self}).cpu()
         # A callback usually refers to the running LAMMPS instance, which doesn't outlive it.
         state["atom_property_callback"] = None
         state["atom_property_values"] = {}
