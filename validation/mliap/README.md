@@ -7,6 +7,9 @@ These scripts validate this branch on CUDA and ROCm GPUs. They live only on the 
 
 - PyTorch with CUDA or ROCm. ROCm's PyTorch also calls the device `cuda`.
 - The `lammps` Python module, built with ML-IAP, PYTHON and KOKKOS (CUDA or HIP back end), with MPI.
+- For KOKKOS with HIP: LAMMPS's `src/KOKKOS/mliap_data_kokkos.h` gives ML-IAP device arrays (`dev(1)`) only under
+  `KOKKOS_ENABLE_CUDA`. Add `KOKKOS_ENABLE_HIP` to that condition before building, or the KOKKOS cases hand the
+  interface host arrays and fail for a reason outside HIPPYNN.
 - `ase` and `mpi4py`. Optional: `numba`, `cupy` or `triton`, to test HIPPYNN's custom kernels.
 - This checkout importable: `pip install -e .` or `export PYTHONPATH=$PWD`.
 
@@ -43,11 +46,17 @@ mismatch with HIPPYNN's own energy, forces or per-atom outputs (as the callback 
 structure without interacting pairs across its boundaries; 4 ranks of which none is without local atoms; or, on
 any rank, a callback missing for an evaluation with local atoms, a requested custom kernel that didn't run,
 KOKKOS data that isn't on the GPU, or GPU memory that changes over repeated evaluations. `per_rank` holds each
-rank's record, with `syncs_per_step` and `ms_per_step`.
+rank's record: evaluations, callbacks and their errors, custom-kernel calls, the device of the data LAMMPS passed,
+local atoms and, on a GPU, memory before and after the repeated evaluations.
 
 `"ghost_neighbor_list": true` marks plain ML-IAP with a multilayer model and ghost atoms. Its forces depend on
 LAMMPS applying the pair forces centred on ghost atoms, which some LAMMPS versions skip. Investigate a failure there
 before attributing it; it may belong to the held ghost-neighbor work.
+
+Reference run on a CPU (LAMMPS 30Sep2026, KOKKOS Serial, `RANKS=1`, PyTorch, numba and sparse kernels): 60
+cases, 48 `PASS` and 12 `FAIL`. All 12 are plain periodic multilayer cases with `"ghost_neighbor_list": true`, and
+only their forces are off. An independent run that applied ALF's ghost-pair correction to such a case brought the
+largest force error from 1.36e-2 to 8.06e-6 eV/Å. Any other failure on a GPU is new.
 
 Keep the `.jsonl` file, along with the LAMMPS version, the PyTorch version and the GPU model.
 
