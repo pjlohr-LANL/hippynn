@@ -71,6 +71,8 @@ Keep the `.jsonl` file, along with the LAMMPS version, the PyTorch version and t
 
 ## Reading The Benchmark
 
+See the [December 2026 hardware benchmark results](BENCHMARK_RESULTS.md) for the CPU, A100, and MI250 comparison.
+
 The benchmark is separate from the validation: no checks and no callback run, so the timed steps are what
 production runs. Every variant evaluates the same calculation: the same seeded model (`model_hash`), built on the
 CPU, saved and loaded as LAMMPS loads a model file (upstream moves a model to its device only when loading it), in
