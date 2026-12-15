@@ -49,6 +49,7 @@ class MLIAPInterface(MLIAPUnified):
         compute_dtype=torch.float32,
         energy_unit: float = None,
         distance_unit: float = None,
+        atom_properties: dict | None = None,
     ):
         """
         :param energy_node: Node for energy
@@ -66,6 +67,14 @@ class MLIAPInterface(MLIAPUnified):
             are divided by it, forces are divided by it, and the model's cutoff (``rcutfac``) is multiplied by it.
             If your model was trained to accept nm as input and LAMMPS uses angstroms,
             use distance_unit = ase.units.nm = 10.
+        :param atom_properties: optional dictionary of names to per-atom nodes of the model, such as atom charges.
+            After each force evaluation, ``atom_property_values`` maps each name to its values for the local
+            atoms, and ``atom_property_callback(values, data)`` is called if it is set, for example to copy them
+            into LAMMPS per-atom vectors. The values are in the model's units: ``energy_unit`` and
+            ``distance_unit`` aren't applied to them. A step without local atoms, or one whose model evaluation fails,
+            leaves ``atom_property_values`` empty. If the callback raises an exception, it propagates unchanged and
+            LAMMPS stops with an error; the step's energies, forces and ``atom_property_values`` are already set.
+            The callback isn't saved when the interface is pickled.
         """
         check_distance_unit(distance_unit)
         super().__init__()
@@ -76,9 +85,13 @@ class MLIAPInterface(MLIAPUnified):
         self.model_device = model_device
         self.energy_unit = energy_unit
         self.distance_unit = distance_unit
+        atom_properties = dict(atom_properties or {})
+        self.atom_property_names = tuple(atom_properties)
+        self.atom_property_callback = None
+        self.atom_property_values = {}
 
         # Build the calculator
-        self.rcutfac, self.species_set, self.graph = setup_LAMMPS_graph(energy_node)
+        self.rcutfac, self.species_set, self.graph = setup_LAMMPS_graph(energy_node, atom_properties)
         if distance_unit is not None:
             self.rcutfac *= distance_unit  # LAMMPS takes the cutoff in its own distance units.
         self.rcutfac_in_lammps_units = True
@@ -199,6 +212,7 @@ class MLIAPInterface(MLIAPUnified):
         :return None
         This function writes results to the input `data`.
         """
+        self.atom_property_values = {}  # No values from an earlier step survive an empty or failed evaluation.
 
         has_local_atoms = data.nlistatoms > 0
         # Even ranks that own no atoms must exchange features and gradients for their ghosts.
@@ -236,7 +250,7 @@ class MLIAPInterface(MLIAPUnified):
 
             # note your sign for rij might need to be +1 or -1, depending on how your implementation works
             inputs = [z_vals, pair_i, pair_j, -rij, nlocal]
-            atom_energy, total_energy, fij = self.graph(*inputs)
+            atom_energy, total_energy, fij, *property_values = self.graph(*inputs)
         finally:
             self.mliap_data = None
             if self.handles:
@@ -285,6 +299,15 @@ class MLIAPInterface(MLIAPUnified):
                 else:
                     data.update_pair_forces_gpu(fij)
 
+        if not has_local_atoms:
+            return
+
+        self.atom_property_values = {
+            name: value.detach() for name, value in zip(self.atom_property_names, property_values, strict=True)
+        }
+        if self.atom_property_callback is not None and self.atom_property_values:
+            self.atom_property_callback(self.atom_property_values, data)
+
     def __getstate__(self):
         state = self.__dict__.copy()
         # LAMMPS attaches a live Cython object here and supplies a new one when it loads the model.
@@ -300,6 +323,9 @@ class MLIAPInterface(MLIAPUnified):
         for buffer in self.graph.buffers():
             memo[id(buffer)] = buffer.detach().cpu()
         state["graph"] = copy.deepcopy(self.graph, memo).cpu()
+        # A callback usually refers to the running LAMMPS instance, which doesn't outlive it.
+        state["atom_property_callback"] = None
+        state["atom_property_values"] = {}
         return state
 
     def __setstate__(self, state):
@@ -315,6 +341,10 @@ class MLIAPInterface(MLIAPUnified):
             self.energy_unit = None
         if not hasattr(self, "distance_unit"):
             self.distance_unit = None
+        if not hasattr(self, "atom_property_names"):
+            self.atom_property_names = ()
+            self.atom_property_callback = None
+            self.atom_property_values = {}
         check_distance_unit(self.distance_unit)  # Earlier versions saved any value.
         if self.distance_unit is not None and not getattr(self, "rcutfac_in_lammps_units", False):
             self.rcutfac *= self.distance_unit  # Earlier versions kept the cutoff in model units.

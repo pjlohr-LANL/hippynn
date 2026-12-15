@@ -97,6 +97,8 @@ New Features:
   ``USE_POLYNOMIAL_KERNELS="triton_parallel"`` evaluates each polynomial in a separate triton program.
 - Added the ``USE_ENV_KERNELS``, ``USE_TENSOR_ENV_KERNELS`` and ``USE_POLYNOMIAL_KERNELS``
   settings, which override ``USE_CUSTOM_KERNELS`` for each family of custom kernels.
+- Added ``atom_properties`` to ``MLIAPInterface`` for per-atom outputs, such as charges,
+  with an optional callback to pass them to LAMMPS.
 
 
 

@@ -44,6 +44,50 @@ the ``pair_style mliap unified`` command in lammps, and ``after loading`` would 
 to run including the ``pair_style`` command and anything to run afterwards.
 
 
+Per-atom outputs
+----------------
+
+Other per-atom outputs of the model, such as charges or classification scores, can be computed with the energy.
+Pass them as ``atom_properties``, a dictionary of names to per-atom nodes. After each force evaluation,
+``unified.atom_property_values`` maps each name to a tensor whose first dimension is the local atoms in LAMMPS
+order. Additional dimensions, such as the class channels, retain their model shape. The interface calls
+``unified.atom_property_callback(values, data)`` if it is set::
+
+    unified = MLIAPInterface(energy_node, ["O", "H"], atom_properties={"charges": charge_node.atom_charges})
+
+    def to_lammps(values, data):
+        # Local atoms come first in LAMMPS' per-atom arrays.
+        charges = lmp.numpy.extract_atom("q")
+        charges[: len(values["charges"])] = values["charges"].reshape(-1).cpu().numpy()
+
+    unified.atom_property_callback = to_lammps
+
+Writing the charges ``q`` needs an atom style that stores them, such as ``charge`` or ``full``.
+The callback runs inside the pair style's force computation, so fixes later in the same step, such as
+``fix efield``, and computes and dumps that read LAMMPS' host arrays see the new values. With KOKKOS, a style that
+reads its own device copy of an array may not see a host write. Only the local atoms are written; ghost atoms
+keep the values LAMMPS last communicated. The values are in the model's units: ``energy_unit`` and ``distance_unit``
+aren't applied to them. A step without local atoms, or one whose model evaluation fails, leaves
+``atom_property_values`` empty. If the callback raises an exception, it propagates unchanged and LAMMPS stops
+with an error; the step's energies, forces and ``atom_property_values`` are already set.
+
+The callback belongs to the Python object and isn't saved when the interface is pickled. A model that a LAMMPS input
+script loads from a file computes the values, but passes them nowhere until a callback is set.
+
+An ensemble made with :func:`~hippynn.graphs.make_ensemble` can report how much its members disagree on each atom's
+energy. Use the mean of the atom energies as the energy, and their standard deviation as a property::
+
+    graph, info = make_ensemble(models)  # each member's atom energy node has db_name="atomenergies"
+    atom_energies = graph.unique_node_from_name("ensemble_atomenergies")
+    unified = MLIAPInterface(atom_energies.mean, ["O", "H"],
+                             atom_properties={"atom_energy_std": atom_energies.std})
+
+This is the sample standard deviation over the members, so it needs at least two of them. It depends on how each
+member divides the energy among atoms, including its reference energies, and doesn't estimate the error of the
+forces. The spread of the total energy comes from each member's energy summed over all atoms and ranks; adding up the
+per-atom standard deviations gives an upper bound.
+
+
 Using LAMMPS activation communication
 -------------------------------------
 
