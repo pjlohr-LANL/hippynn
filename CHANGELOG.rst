@@ -105,6 +105,7 @@ New Features:
 Improvements:
 -------------
 
+- Improve ``MLIAPInterface`` speed on GPUs by keeping the local atom count on the CPU.
 - Adjust the Database loader so that data is immediately transformed into
   PyTorch Tensors, rather than performing this transformation as part of 
   creating the data splits. 

@@ -219,7 +219,8 @@ class MLIAPInterface(MLIAPUnified):
         if not has_local_atoms and not (settings.COMM_FEATURES_LAMMPS and hasattr(data, "forward_exchange")):
             data.energy = 0.0
             return
-        nlocal = self.as_tensor(data.nlistatoms)
+        # On the CPU: the graph only slices with it, and a device scalar would sync once per slice.
+        nlocal = torch.as_tensor(data.nlistatoms, device="cpu")
 
         self.mliap_data = data  # hook data onto the (persistent) object for, e.g., comms hooks. This is needed!
         try:
