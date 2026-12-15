@@ -1,7 +1,8 @@
 # ML-IAP hardware validation
 
-These scripts validate this branch on CUDA and ROCm GPUs. They live only on the fork's
-`integration/mliap-upstream` branch and are not part of any upstream PR.
+These scripts validate this branch on CUDA and ROCm GPUs. They live only on the fork, on its
+`integration/mliap-upstream` branch and, with the PR 3 benchmark below, on `validation/mliap-nlocal`, and are not
+part of any upstream PR.
 
 ## Environment
 
@@ -93,3 +94,78 @@ per-atom outputs. Upstream also keeps the local-atom count on the GPU and reads 
 reads. Known remaining synchronizations: the energy reported to LAMMPS (interface; plain LAMMPS also
 copies energies and forces to the host), HIPPYNN's padding indexer (`nonzero`, model) and its check for distances
 under the sensitivity range (one per interaction layer, model).
+
+## Isolating PR 3: The Local Atom Count On The CPU
+
+The benchmark above compares upstream with the whole series, so it can't attribute the drop in interface scalar
+reads to PR 3 alone. PR 1 already removes `nlocal.item()` from the check for ranks without local atoms. PR 3 keeps
+the local atom count (`data.nlistatoms`) on the CPU, so that slicing the local atoms out of the model's outputs
+doesn't read it back from the GPU. `run_nlocal_benchmark.sh` compares just that change:
+
+- baseline: PR 2's tip, `de0e935` (`review/mliap-properties-v2`);
+- optimized: PR 3's tip, `08c2753` (`review/mliap-performance-v2`), whose only change from PR 2 is that line.
+
+The graph slices once for the atom energies and once for each per-atom output, so PR 2 should read the count
+1 + k times per step with k outputs, and PR 3 not at all. Stand-in data on an Apple GPU gives 1, 2 and 4 interface
+scalar reads for 0, 1 and 3 outputs in PR 2, and 0 in PR 3. Expected in LAMMPS, per step:
+
+| | PR 2, 0 / 1 / 3 outputs | PR 3 |
+|---|---|---|
+| plain LAMMPS | 1 / 2 / 4 | 0 |
+| KOKKOS | 2 / 3 / 5 | 1 (the energy reported to LAMMPS) |
+
+### Running It
+
+On a GPU node, from this checkout (`validation/mliap-nlocal`), with two clean checkouts of the commits:
+
+    git fetch fork                                        # fork: pjlohr-LANL/hippynn
+    git worktree add --detach ../hippynn-pr2 de0e935
+    git worktree add --detach ../hippynn-pr3 08c2753
+    BASELINE=$PWD/../hippynn-pr2 OPTIMIZED=$PWD/../hippynn-pr3 DEVICE=cuda \
+        ./validation/mliap/run_nlocal_benchmark.sh
+
+The script refuses checkouts at other commits or with changes. Defaults: plain and KOKKOS LAMMPS, 120, 6000 and
+48000 atoms, 0, 1 and 3 outputs, PyTorch's and HIPPYNN's automatic kernels, and 5 rounds; each case warms up for 20
+steps and times 5 blocks of 100. That is 72 processes per round. Plain LAMMPS at 48000 atoms takes most of the time,
+so plain and KOKKOS can run as separate jobs (`LAMMPS_MODES=plain`, `LAMMPS_MODES=kokkos`) and be compared together.
+Run each job on one node, and use the same environment for every job on one GPU type. Check the scripts on a CPU
+first with a small matrix:
+
+    BASELINE=... OPTIMIZED=... DEVICE=cpu ATOMS=120 ROUNDS=2 STEPS=10 REPEATS=2 \
+        ./validation/mliap/run_nlocal_benchmark.sh
+
+A Slurm job, with placeholders for the site's settings:
+
+    #!/bin/bash
+    #SBATCH --partition=<gpu partition> --nodes=1 --gres=gpu:1 --time=08:00:00
+    source <environment with torch, lammps, ase and mpi4py>
+    cd <this checkout>
+    BASELINE=<hippynn-pr2> OPTIMIZED=<hippynn-pr3> DEVICE=cuda LAMMPS_MODES=plain \
+        ./validation/mliap/run_nlocal_benchmark.sh
+
+Apple MPS can't run these cases: LAMMPS passes float64 arrays, and MPS has no float64.
+
+### What It Checks And Reports
+
+Each round runs every setting with both variants back to back, one process each, in alternating order (baseline
+first in odd rounds), so drift in the machine affects both alike. Everything but the HIPPYNN checkout is the same:
+interpreter, LAMMPS, seeded model, structure, kernels, commands and steps. `compare_nlocal.py` then:
+
+- fails if the variants differ in model weights, kernels, precision, LAMMPS, torch or GPU, if a step has more than one
+  force evaluation, or if they disagree numerically: the potential energy, forces and per-atom outputs of one
+  evaluation before the warm-up (`--check-file`), and the potential energies after the warm-up and after the timed
+  steps, must agree to `--rtol` (default 1e-5) relative to each quantity's largest magnitude. It also prints the
+  largest difference between rounds of one variant, which is nonzero where GPU reductions are nondeterministic;
+- prints, per setting: the interface's scalar reads and all host waits in one step, baseline -> optimized (and
+  PyTorch's own count of synchronizing calls on CUDA and ROCm); each variant's ms per step as the median over rounds,
+  with the lowest and highest; and the paired change, optimized over baseline in the same round, as its median and
+  range over rounds, with how many rounds the optimized variant was faster, both for the whole step and for HIPPYNN's
+  `compute_forces`. A `!` marks a setting where the optimized variant was slower in every round by a median of
+  more than 1%;
+- prints a second table, by number of outputs, of the reads removed and the median change, to show whether the
+  benefit grows with the outputs requested;
+- writes one summary row per setting to `nlocal-<device>-<time>.csv`.
+
+To compare separate jobs: `python validation/mliap/compare_nlocal.py nlocal-cuda-A.jsonl nlocal-cuda-B.jsonl --csv
+summary.csv`. Keep the `.jsonl` files and their `-checks` folders, with the LAMMPS version, the PyTorch version and the
+GPU model.

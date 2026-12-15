@@ -27,6 +27,10 @@ Synchronizations: one more step, after the timing, under two counters.
   (the model). Works on CUDA, HIP and MPS.
 - "cuda_sync_warnings" (CUDA and HIP): torch.cuda.set_sync_debug_mode's warnings over the whole step, by origin.
 LAMMPS's own synchronizations (KOKKOS fences) are invisible to torch; they are in the LAMMPS share of the time.
+
+--check-file: before the warm-up, one evaluation ("run 0") whose potential energy, forces and per-atom outputs, in
+atom-ID order, are saved to that .npz file, so compare_nlocal.py can check that two HIPPYNN versions agree. It runs
+outside the timed and counted steps.
 """
 import argparse
 import inspect
@@ -49,6 +53,7 @@ parser.add_argument("--layers", type=int, default=2)
 parser.add_argument("--warmup", type=int, default=20)
 parser.add_argument("--steps", type=int, default=100)
 parser.add_argument("--repeats", type=int, default=5)
+parser.add_argument("--check-file", help="save one evaluation's energy, forces and per-atom outputs to this .npz")
 args = parser.parse_args()
 sys.path.insert(0, args.hippynn)
 
@@ -118,6 +123,18 @@ lmp.commands_list([
     *case.setup_commands(atoms, 1, ghost_neighbors, args.layers * 2 * float(unified.rcutfac) + case.SKIN),
     "velocity all create 0.0 1", "fix integrate all nve", "timestep 0.00005", "thermo 0",
 ])
+if args.check_file:
+    import numpy as np
+
+    lmp.command("run 0 post no")
+    forces = np.ctypeslib.as_array(lmp.gather_atoms("f", 1, 3)).reshape(-1, 3)  # In atom-ID order.
+    ids = np.array(lmp.numpy.extract_atom("id")[: lmp.extract_global("nlocal")])
+    order = np.argsort(ids)
+    values = getattr(unified, "atom_property_values", {})
+    np.savez_compressed(args.check_file, pe=lmp.get_thermo("pe"), forces=forces,
+                        **{f"output_{name}": value.cpu().numpy().reshape(len(ids), -1)[order]
+                           for name, value in values.items()})
+
 lmp.command(f"run {args.warmup} post no")
 pe_start = lmp.get_thermo("pe")
 
@@ -160,7 +177,7 @@ print(json.dumps({
     "gpu": torch.cuda.get_device_name() if gpu else None,
     "kernels": custom_kernels.CUSTOM_KERNELS_ACTIVE, "dtype": str(unified.compute_dtype),
     "model_hash": model_hash, "ghost_neighbor_list": ghost_neighbors,
-    "pe_start": pe_start, "pe_end": pe_end,
+    "pe_start": pe_start, "pe_end": pe_end, "check_file": args.check_file,
     "ms_per_step": blocks, "median_ms_per_step": statistics.median(blocks),
     "hippynn_ms_per_step": hippynn_blocks, "median_hippynn_ms_per_step": statistics.median(hippynn_blocks),
     "evaluations_per_step": calls / (args.steps * args.repeats),
