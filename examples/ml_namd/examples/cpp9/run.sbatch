@@ -8,7 +8,8 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --time=16:00:00
-#SBATCH --output=cpp9-namd-%j.log
+#SBATCH --chdir=/users/pjlohr/projects/cpp/training/cpp9-v4-namd
+#SBATCH --output=slurm-%j.log
 set -euo pipefail
 REPO=${REPO:-/users/pjlohr/github/hippynn}
 PY=${PY:-/users/pjlohr/.venvs/cpp9-namd/bin/python}
@@ -32,6 +33,7 @@ elif [[ "$MODE" == production ]]; then
 else
     echo 'MODE must be smoke or production'; exit 1
 fi
+HIPPYNN_USE_CUSTOM_KERNELS=False "$PY" -m unittest discover -s examples/ml_namd/examples/cpp9 -v > "$RUN/workflow-tests.log" 2>&1
 export HIPPYNN_USE_CUSTOM_KERNELS=triton
 "$PY" -m pytest -q tests/test_tensor_envsum.py tests/test_polynomial_invariants.py tests/test_env_kernels.py > "$RUN/kernel-tests.log" 2>&1
 "$PY" -c 'import importlib.metadata as m,sys,json,torch; print(json.dumps(dict(python=sys.version,torch=torch.__version__,cuda=torch.version.cuda,packages={d.metadata["Name"]:d.version for d in m.distributions()}),indent=2))' > "$RUN/environment.json"

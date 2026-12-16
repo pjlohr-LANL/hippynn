@@ -321,6 +321,21 @@ def evaluate(a):
     write_json(a.run/'evaluation.json',report)
 
 
+def gradient_snapshot(model):
+    # GraphModule's numeric module indices can vary with valid topological order.
+    # Match parameters by semantic node name rather than those numeric indices.
+    result={}
+    for node in model.forward_output_list:
+        module=model.get_module(node)
+        if module is not None:
+            for name,param in module.named_parameters():
+                if param.grad is not None:
+                    key=f'{node.name}/{name}'
+                    if key in result: raise ValueError(f'Ambiguous parameter name: {key}')
+                    result[key]=param.grad.detach().cpu()
+    return result
+
+
 def profile_case(a):
     import torch
     import hippynn
@@ -360,7 +375,7 @@ def profile_case(a):
             value.backward()
             if step==0:
                 torch.save({'outputs':{n.name:x.detach().cpu() for n,x in zip(model.nodes_to_compute,predicted)},
-                    'gradients':{n:p.grad.detach().cpu() for n,p in model.named_parameters() if p.grad is not None}},
+                    'gradients':gradient_snapshot(model)},
                     a.run/f'parity_{a.stage}_{a.backend}_{a.batch}.pt')
             optim.step()
         torch.cuda.synchronize()

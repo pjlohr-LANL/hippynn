@@ -112,6 +112,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(value))
             value.backward()
             self.assertTrue(any(p.grad is not None for p in modules.model.parameters()))
+            self.assertTrue(w.gradient_snapshot(modules.model))
 
     def test_gdv_generalizes_preserves_legacy(self):
         # The helper depends only on NumPy, so isolate it from optional model imports.

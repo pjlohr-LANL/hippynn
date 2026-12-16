@@ -59,12 +59,13 @@ sbatch --export=ALL,MODE=production examples/ml_namd/examples/cpp9/run.sbatch
 
 Defaults: `gpu80`, one A100 80 GB, account `s17_cint_g`, eight CPU threads, 16 hours.
 Set `REPO`, `PY`, and `RUN` explicitly with `--export` when using other locations.
-The default smoke run uses a separate `RUN-smoke` directory with up to 1000 rows,
+Slurm logs go to the default external run directory; override `--chdir` and `--output`
+when relocating a run. The default smoke run uses a separate `RUN-smoke` directory with up to 1000 rows,
 preserves production split assignments, and runs two epochs per model. Production
 uses the full prepared pool, at most 300 epochs, patience 50, HIP-HOP145, and the PR's
 baseline learning rate, cutoffs, regularization, and phase-insensitive coupling loss.
 
-Jobs first run upstream kernel tests, then profile batches 1,2,4,8,16,32,64 in fresh
+Jobs first run the CPP unit tests and upstream kernel tests, then profile batches 1,2,4,8,16,32,64 in fresh
 processes for PyTorch and Triton. Profiling uses real model/loss/optimizer steps and
 force-bearing evaluation. Forward outputs and parameter gradients are compared
 before selecting Triton (float32 atol/rtol 1e-4). The fastest safe batch is chosen
