@@ -41,13 +41,15 @@ from hiphop_predictor_v3 import HiphopPredictorV3, build_gdv_from_forces, N_ATOM
 class ModelBComposedPredictor:
     def __init__(self, modelA_dir, modelB_dir, head_module_dir, *,
                  pairs=("12", "13", "23"), energy_offset=None,
-                 device="auto", dtype="float64"):
+                 device="auto", dtype="float64", expected_species=None):
         self.pairs = list(pairs)
         self._pair_states = sorted({int(c) for p in self.pairs for c in p})  # e.g. 1,2,3
         statesA = sorted(set([0]) | set(self._pair_states))                  # 0..3 for A
 
         kwA = dict(states=statesA, pairs=(), energies=True, forces=True,
                    nacr=False, device=device, dtype=dtype)
+        if expected_species is not None:
+            kwA["expected_species"] = expected_species
         if energy_offset is not None:
             kwA["energy_offset"] = float(energy_offset)
         # Model A = pure E+F: no NACR/GDV/GAP nodes, so nacr=False (no GDV inputs,
@@ -60,7 +62,8 @@ class ModelBComposedPredictor:
         self.predB = HiphopPredictorV3(
             modelB_dir, head_module_dir, states=(), pairs=self.pairs,
             energies=False, forces=False, nacr=True, allow_forces_gdv=False,
-            device=device, dtype=dtype)
+            device=device, dtype=dtype,
+            **({"expected_species": expected_species} if expected_species is not None else {}))
         if not self.predB._has_gap:
             raise ValueError(
                 "Model B has no GAP inputs -> not a gap-gated v3 head; "

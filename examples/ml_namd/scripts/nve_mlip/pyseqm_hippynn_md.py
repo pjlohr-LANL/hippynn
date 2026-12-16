@@ -93,7 +93,7 @@ try:
 except Exception as _e:  # noqa: BLE001
     print(f"[warn] unified_training __main__ inject skipped: {_e}")
 
-from hippynn.experiment.serialization import load_model_from_cwd  # noqa: E402
+from hippynn.experiment.checkpoints import load_model_from_cwd  # noqa: E402
 from hippynn.graphs import GraphModule  # noqa: E402
 from hippynn.tools import active_directory  # noqa: E402
 

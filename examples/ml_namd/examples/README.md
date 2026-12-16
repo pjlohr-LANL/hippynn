@@ -28,3 +28,9 @@ ensemble; `gdv_only` and `geom_only` are the ablation heads.
 ## Adapting to another molecule
 The pipeline is molecule-agnostic. To run it on a different system (your own `acn_` arrays + a few
 per-system settings), see [`../docs/bring_your_own_dataset.md`](../docs/bring_your_own_dataset.md).
+
+## CPP9 V4
+
+The [CPP9 workflow](cpp9/README.md) converts accepted ALF HDF5 labels, trains and
+evaluates a frozen Model A → Model B pair, and profiles the current development
+Triton kernels on Chicoma. It uses a separate environment and external run directories.

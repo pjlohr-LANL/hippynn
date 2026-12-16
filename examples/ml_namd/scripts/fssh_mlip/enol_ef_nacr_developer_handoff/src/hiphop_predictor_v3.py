@@ -55,7 +55,7 @@ def build_gdv_from_forces(pairs, forces):
     need = sorted({int(c) for p in pairs for c in p})
     if need and need[0] < 1:
         raise ValueError("GDV pairs are 1-indexed excited states; state 0 is never used")
-    F = {s: np.asarray(forces[s], np.float64).reshape(-1, 3 * N_ATOMS) for s in need}
+    F = {s: np.asarray(forces[s], np.float64).reshape(len(forces[s]), -1) for s in need}
     return {p: (F[int(p[0])] - F[int(p[1])]).astype(np.float32, copy=False) for p in pairs}
 
 
@@ -63,7 +63,9 @@ class HiphopPredictorV3:
     def __init__(self, model_dir, head_module_dir, *, states=range(MAX_STATE + 1),
                  pairs=ALL_PAIRS, energies=True, forces=True, nacr=True,
                  allow_forces_gdv=True, energy_offset=DEFAULT_OFFSET,
-                 device="auto", dtype="float64"):
+                 device="auto", dtype="float64", expected_species=EXPECTED_SPECIES):
+        self.expected_species = tuple(expected_species)
+        self.n_atoms = len(self.expected_species)
         self.states = sorted({int(s) for s in states})
         self.pairs = list(pairs)
         self.energies, self.forces, self.nacr = bool(energies), bool(forces), bool(nacr)
@@ -92,7 +94,7 @@ class HiphopPredictorV3:
                 pass  # v1/v3 may be absent for pure-v2 checkpoints; that's fine
 
         import torch
-        from hippynn.experiment.serialization import load_model_from_cwd
+        from hippynn.experiment.checkpoints import load_model_from_cwd
         from hippynn.graphs import GraphModule
         from hippynn.tools import active_directory
         self._torch = torch
@@ -194,9 +196,9 @@ class HiphopPredictorV3:
 
     def _tensors(self, Z, R, nframes):
         t = self._torch
-        Zt = t.as_tensor(np.asarray(Z).reshape(nframes, N_ATOMS), dtype=t.int64, device=self.device)
+        Zt = t.as_tensor(np.asarray(Z).reshape(nframes, self.n_atoms), dtype=t.int64, device=self.device)
         # fresh tensor: GraphModule.forward calls requires_grad_() IN PLACE
-        Rt = t.as_tensor(np.asarray(R).reshape(nframes, N_ATOMS, 3),
+        Rt = t.as_tensor(np.asarray(R).reshape(nframes, self.n_atoms, 3),
                          dtype=self._dtype, device=self.device).clone().requires_grad_(True)
         return Zt, Rt
 
@@ -223,8 +225,8 @@ class HiphopPredictorV3:
         if check_species:
             for row in Z:
                 got = [int(z) for z in row if int(z) > 0]
-                if got != list(EXPECTED_SPECIES):
-                    raise ValueError(f"species order {got} != training order {list(EXPECTED_SPECIES)}")
+                if got != [int(z) for z in self.expected_species if int(z) > 0]:
+                    raise ValueError(f"species order {got} != training order {list(self.expected_species)}")
 
         # ---- GDV ----
         gdv_arrays = {}
@@ -232,14 +234,14 @@ class HiphopPredictorV3:
             if gdv_source == "file":
                 if gdv is None:
                     raise ValueError('gdv_source="file" needs gdv={pair:(N,45)}')
-                gdv_arrays = {p: np.asarray(gdv[p]).reshape(nframes, 3 * N_ATOMS) for p in self.pairs}
+                gdv_arrays = {p: np.asarray(gdv[p]).reshape(nframes, 3 * self.n_atoms) for p in self.pairs}
             elif gdv_source == "forces":
                 if self._graph_force is None:
                     raise ValueError("this predictor was built with allow_forces_gdv=False")
                 Zt, Rt = self._tensors(Z, R, nframes)
                 with t.enable_grad():
                     fouts = self._graph_force(Zt, Rt)
-                fdict = {s: o.detach().to("cpu").numpy().reshape(nframes, N_ATOMS, 3)
+                fdict = {s: o.detach().to("cpu").numpy().reshape(nframes, self.n_atoms, 3)
                          for s, o in zip(self._force_states, fouts)}
                 gdv_arrays = build_gdv_from_forces(self.pairs, fdict)
             else:
@@ -291,10 +293,10 @@ class HiphopPredictorV3:
                     out["gap"][s] = out["sE"][s].astype(np.float64) - out["sE"][0].astype(np.float64)
         if self.forces:
             for s in self.states:
-                out["F"][s] = raw[f"F{s}"].reshape(nframes, N_ATOMS, 3)
+                out["F"][s] = raw[f"F{s}"].reshape(nframes, self.n_atoms, 3)
         if self.nacr:
             for p in self.pairs:
-                out["dENACR"][p] = raw[f"dENACR{p}"].reshape(nframes, 3 * N_ATOMS)
+                out["dENACR"][p] = raw[f"dENACR{p}"].reshape(nframes, 3 * self.n_atoms)
             if gap_arrays:
                 out["gap_input"] = gap_arrays
         out["nframes"] = nframes

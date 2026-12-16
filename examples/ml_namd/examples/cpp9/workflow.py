@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""CPP9 accepted-label conversion, A/B training, profiling, and held-out evaluation."""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+TRAIN = ROOT / 'scripts/training'
+TOOLS = TRAIN / 'tools'
+HANDOFF = ROOT / 'scripts/fssh_mlip/enol_ef_nacr_developer_handoff/src'
+for directory in (HANDOFF, TOOLS, TRAIN):
+    sys.path.insert(0, str(directory))
+PAIRS = ('12', '13', '23')
+
+
+def write_json(path, obj):
+    Path(path).write_text(json.dumps(obj, indent=2) + '\n')
+
+
+def digest(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def array(pool, key):
+    return np.load(Path(pool) / f'acn_{key}.npy', mmap_mode='r')
+
+
+def validate_sources(f, cache=None):
+    """HDF5 silently supplies fill values for missing virtual sources: fail first."""
+    import h5py
+    cache = {} if cache is None else cache
+    def check(name, item):
+        if isinstance(item, h5py.Dataset) and item.is_virtual:
+            for source in item.virtual_sources():
+                filename = Path(os.fsdecode(source.file_name))
+                if str(filename) == '.':
+                    continue
+                if not filename.is_absolute():
+                    filename = Path(f.filename).parent / filename
+                if filename not in cache:
+                    if not filename.is_file():
+                        raise ValueError(f'{name}: missing virtual source {filename}')
+                    with h5py.File(filename, 'r') as backing:
+                        names=[]
+                        backing.visit(names.append)
+                        cache[filename]=set(names)
+                if os.fsdecode(source.dset_name).lstrip('/') not in cache[filename]:
+                    raise ValueError(f'{filename}: missing {source.dset_name}')
+    f.visititems(check)
+
+
+def read_group(g):
+    """Read bounded ALF parts once instead of reopening each part for every field."""
+    import h5py
+    keys=['coordinates','species','nac_pairs','nacr','absolute_state_energies','_id']
+    keys += [f'{kind}{k}' for kind in ('E','F') for k in range(4)]
+    if not g['coordinates'].is_virtual:
+        return {k:g[k][:] for k in keys}
+    def mapping(dataset):
+        result=[]
+        for v in dataset.virtual_sources():
+            start,end=v.vspace.get_select_bounds()
+            if start[1:]!=(0,)*(dataset.ndim-1) or end[1:]!=tuple(n-1 for n in dataset.shape[1:]):
+                raise ValueError('Expected whole-frame virtual mappings')
+            if v.vspace.get_select_npoints()!=(end[0]-start[0]+1)*int(np.prod(dataset.shape[1:])):
+                raise ValueError('Noncontiguous virtual mapping')
+            result.append((os.fsdecode(v.file_name),start[0],end[0]+1))
+        return result
+    layout=mapping(g['coordinates'])
+    output={k:(np.empty(g[k].shape,dtype=g[k].dtype) if g[k].is_virtual else g[k][:]) for k in keys}
+    virtual=[k for k in keys if g[k].is_virtual]
+    for k in virtual:
+        if mapping(g[k])!=layout:
+            raise ValueError(f'{k}: different row mapping from coordinates')
+        for v in g[k].virtual_sources():
+            if os.fsdecode(v.dset_name)!=f'{g.name}/{k}':
+                raise ValueError(f'{k}: unexpected backing dataset path')
+    shapes={k:g[k].shape for k in virtual}
+    group_name=g.name
+    coverage=np.zeros(output['coordinates'].shape[0],dtype=np.uint32)
+    for filename,start,stop in layout:
+        path=Path(filename)
+        if not path.is_absolute(): path=Path(g.file.filename).parent/path
+        with h5py.File(path,'r') as f:
+            for k in virtual:
+                value=f[f'{group_name}/{k}'][:]
+                if value.shape!=(stop-start,*shapes[k][1:]):
+                    raise ValueError(f'{path}/{k}: backing shape does not match virtual rows')
+                output[k][start:stop]=value
+        coverage[start:stop]+=1
+    if not np.all(coverage==1): raise ValueError('Virtual mappings do not partition frames')
+    return output
+
+
+def grouped_masks(R, gap, seed=42):
+    """Translation-invariant, rounded coordinate duplicates share a partition."""
+    groups = {}
+    for i, r in enumerate(R):
+        key = hashlib.sha256(np.round(r-r[0], 6).astype('<f8').tobytes()).digest()
+        groups.setdefault(key, []).append(i)
+    representatives = np.array([v[0] for v in groups.values()])
+    values = np.abs(gap[representatives])
+    bins = np.digitize(values, np.quantile(values, np.linspace(0, 1, 21))[1:-1])
+    rng = np.random.default_rng(seed)
+    masks = {k: np.zeros(len(R), dtype=bool) for k in ('train', 'valid', 'test')}
+    members = list(groups.values())
+    for b in np.unique(bins):
+        indices = np.flatnonzero(bins == b)
+        rng.shuffle(indices)
+        n = len(indices); nt = round(.1*n); nv = round(.1*n)
+        for key, ids in [('test', indices[:nt]), ('valid', indices[nt:nt+nv]), ('train', indices[nt+nv:])]:
+            for j in ids:
+                masks[key][members[j]] = True
+    if any(not m.any() for m in masks.values()):
+        raise ValueError('Insufficient distinct geometries for all three partitions')
+    return masks
+
+
+def prepare(a):
+    import h5py
+    pool = a.run / 'pool'
+    if pool.exists():
+        raise FileExistsError(f'{pool}: use a fresh run directory')
+    cache = {}
+    rows = {}; provenance = []; source_hashes = {}; species = None
+    for shard in sorted((a.data / 'h5store').glob('data-*.h5')):
+        source_hashes[shard.name] = digest(shard)
+        with h5py.File(shard, 'r') as f:
+            validate_sources(f, cache)
+            print(f"Reading {shard.name}", flush=True)
+            for name, g in f.items():
+                if not isinstance(g, h5py.Group):
+                    continue
+                g = read_group(g)
+                z = np.array([{'C':6, 'H':1}[os.fsdecode(x)] for x in g['species'][:]], dtype=np.int64)
+                if species is None:
+                    species = z
+                if not np.array_equal(z, species) or len(z) != 90:
+                    raise ValueError('Expected consistent CPP9 atom order and 90 atoms')
+                if not np.array_equal(g['nac_pairs'][:], [[1,2],[1,3],[2,3]]):
+                    raise ValueError('Unexpected coupling pair order')
+                R = g['coordinates'][:]; n = len(R)
+                if R.shape != (n,90,3): raise ValueError('Invalid coordinate shape')
+                energies = np.stack([g[f'E{k}'][:] for k in range(4)], axis=1)
+                offsets = g['absolute_state_energies'][:] - energies
+                offset = float(np.median(offsets))
+                if not np.allclose(offsets, offset, atol=1e-7, rtol=0):
+                    raise ValueError('Inconsistent energy shift')
+                if rows and abs(offset - energy_offset) > 1e-7:
+                    raise ValueError('Energy shift changed between shards')
+                energy_offset = offset
+                batch = {'R': R, 'Z': np.broadcast_to(z, (n,len(z))).copy()}
+                for k in range(4):
+                    batch[f'sE{k}'] = energies[:, k]
+                    batch[f'F{k}'] = g[f'F{k}'][:]
+                    if batch[f'F{k}'].shape != (n,90,3): raise ValueError(f'Invalid F{k} shape')
+                nacr = g['nacr'][:]
+                if nacr.shape != (n,3,90,3):
+                    raise ValueError('Invalid coupling shape')
+                for p, (i,j) in enumerate(((1,2),(1,3),(2,3))):
+                    gap = energies[:,j] - energies[:,i]
+                    batch[f'GAP{i}{j}'] = gap
+                    batch[f'dENACR{i}{j}'] = (nacr[:,p] * gap[:,None,None]).reshape(n,-1)
+                for k,v in batch.items():
+                    if not np.isfinite(v).all():
+                        raise ValueError(f'{shard}/{name}/{k}: nonfinite values')
+                    rows.setdefault(k, []).append(v)
+                provenance.extend((shard.name,name,os.fsdecode(x)) for x in g['_id'][:])
+    if not rows:
+        raise ValueError('No accepted labels found')
+    if len({p[2] for p in provenance}) != len(provenance):
+        raise ValueError('Duplicate source IDs')
+    pool.mkdir(parents=True)
+    for k, chunks in rows.items():
+        np.save(pool/f'acn_{k}.npy', np.concatenate(chunks))
+    masks = grouped_masks(array(pool,'R'), array(pool,'GAP12'))
+    split = a.run/'split'; split.mkdir()
+    for k,m in masks.items():
+        np.save(split/f'acn_split_mask_{k}.npy',m)
+    write_json(a.run/'frames.json',provenance)
+    write_json(a.run/'dataset.json',dict(frames=len(provenance),species=species.tolist(),
+        energy_offset=energy_offset,source_hashes=source_hashes,
+        split={k:int(m.sum()) for k,m in masks.items()},seed=42,
+        units=dict(R='angstrom',sE='eV',F='eV/angstrom',dENACR='eV/angstrom')))
+
+
+def subset(a):
+    """Prepare a smoke run with up to 1000 rows, preserving the production partition."""
+    if (a.run/'pool').exists(): raise FileExistsError('Smoke pool already exists')
+    source=a.data.resolve()
+    rng=np.random.default_rng(42)
+    masks={k:np.load(source/f'split/acn_split_mask_{k}.npy') for k in ('train','valid','test')}
+    selected=[]
+    for k,count in [('train',800),('valid',100),('test',100)]:
+        ids=np.flatnonzero(masks[k]); selected.extend(rng.choice(ids,min(count,len(ids)),replace=False))
+    selected=np.sort(selected)
+    (a.run/'pool').mkdir(); (a.run/'split').mkdir()
+    for p in (source/'pool').glob('acn_*.npy'):
+        np.save(a.run/'pool'/p.name,np.load(p,mmap_mode='r')[selected])
+    for k,mask in masks.items(): np.save(a.run/f'split/acn_split_mask_{k}.npy',mask[selected])
+    meta=json.loads((source/'dataset.json').read_text()); meta['frames']=len(selected)
+    meta['split']={k:int(m[selected].sum()) for k,m in masks.items()}
+    meta['subset_source']=str(source)
+    write_json(a.run/'dataset.json',meta)
+    frames=json.loads((source/'frames.json').read_text())
+    write_json(a.run/'frames.json',[frames[i] for i in selected])
+
+
+def config(a, stage, batch, epochs):
+    from config_gen import SPEC
+    d = dict(SPEC)
+    d.update(network_type='hiphopnn',possible_species='0 1 6',n_atoms=90,dataset_prefix='acn_',
+        train_energies=str(stage=='A').lower(),train_forces=str(stage=='A').lower(),
+        train_tdipoles='false',train_scaled_nacrs=str(stage=='B').lower(),
+        include_ground_state='true',force_sign=-1,energy_weight=1.,force_weight=1.,
+        stopping_key='Loss', seed=42, batch_size=batch, eval_batch_size=batch,
+        max_batch_size=batch,max_epochs=epochs,plot_frequency=1000,
+        data_dir=a.run/('pool' if stage=='A' else 'genA_pool'),
+        output_dir=a.run/stage/'model')
+    if stage=='B':
+        d.update(scaled_nacr_head='direct_vector_v3',targeted_scaled_nacr_pairs='12, 13, 23',
+            direct_nacr_v2_mode='gdv_pair_mixing_residual',direct_nacr_gap_gate_mode='learned',
+            gdv_source='file',gap_file_template='{prefix}GAP{pair}.npy',
+            gdv_file_template='{prefix}GDV{pair}.npy',nacr_weight=1.,
+            phasesign_corrected_scaled_nacr='false')
+    path=a.run/f'{stage}.inp'
+    path.write_text('\n'.join(f'{k} = {v}' for k,v in d.items())+'\n')
+    return path
+
+
+def train(a):
+    profile=json.loads((a.run/f'profile_{a.stage}.json').read_text())
+    batch=profile['batch']
+    modeldir=a.run/a.stage/'model'
+    if modeldir.exists() and not a.resume: raise FileExistsError(f'{modeldir}: use --resume or a fresh run')
+    cfg=config(a,a.stage,batch,a.epochs)
+    if a.resume:
+        with cfg.open('a') as f: f.write('restart = true\n')
+    command=[sys.executable,str(TOOLS/'run_train_rndsplit.py'),'--config_file',str(cfg),
+        '--trainer-dir',str(TRAIN),'--tools-dir',str(TOOLS),'--reuse-masks-from',str(a.run/'split')]
+    env=dict(os.environ,HIPPYNN_USE_CUSTOM_KERNELS=profile['backend'])
+    if a.stage=='B':
+        stamp=json.loads((a.run/'genA_pool/genA_source.json').read_text())
+        if stamp['best_model_sha256']!=digest(a.run/'A/model/best_model.pt'):
+            raise ValueError('A checkpoint no longer matches genA')
+    subprocess.run(command,env=env,check=True)
+    if a.stage=='B': write_json(a.run/'B/model/model_a_source.json',stamp)
+
+
+def gena(a):
+    if (a.run/'genA_pool').exists(): raise FileExistsError('genA_pool already exists; use a fresh run')
+    records=json.loads((a.run/'profile_A_cases.json').read_text())
+    safe=[r for r in records if r.get('backend')=='False' and r.get('mode')=='eval'
+          and r.get('peak_reserved',float('inf')) <= .8*r.get('total',0)]
+    if not safe: raise RuntimeError('No qualified PyTorch batch for genA')
+    a.batch=min(safe,key=lambda r:r['seconds']/r['batch'])['batch']
+    env=dict(os.environ,MODELA_DIR=str(a.run/'A/model'),DATA_DIR=str(a.run/'pool'),
+        MODELB_OUT=str(a.run/'genA_pool'),GENA_TRAIN_DIR=str(TRAIN))
+    subprocess.run([sys.executable,str(ROOT/'scripts/data_generation/gen_modelA_inputs.py'),
+        '--tautomer','cpp9','--chunk',str(a.batch),'--device',a.device],env=env,check=True)
+
+
+def load_predictor(a):
+    import unified_training
+    import __main__
+    for k in dir(unified_training):
+        if not k.startswith('__'): setattr(__main__,k,getattr(unified_training,k))
+    from modelb_composed_predictor import ModelBComposedPredictor
+    meta=json.loads((a.run/'dataset.json').read_text())
+    return ModelBComposedPredictor(str(a.run/'A/model'),str(a.run/'B/model'),str(TRAIN),
+        device=a.device,dtype='float64',expected_species=meta['species'],energy_offset=meta['energy_offset'])
+
+
+def scores(pred, ref, phase=False):
+    pred=np.asarray(pred).reshape(len(pred),-1); ref=np.asarray(ref).reshape(len(ref),-1)
+    if phase:
+        sign=np.where((pred*ref).sum(axis=1)<0,-1.,1.)
+        pred=pred*sign[:,None]
+    err=pred-ref
+    return dict(n=len(ref),mae=float(np.abs(err).mean()),rmse=float(np.sqrt((err**2).mean())))
+
+
+def evaluate(a):
+    os.environ['HIPPYNN_USE_CUSTOM_KERNELS']='False'
+    stamp=json.loads((a.run/'genA_pool/genA_source.json').read_text())
+    b_stamp=json.loads((a.run/'B/model/model_a_source.json').read_text())
+    if b_stamp['best_model_sha256']!=stamp['best_model_sha256']: raise ValueError('B was trained with another A')
+    if stamp['best_model_sha256'] != digest(a.run/'A/model/best_model.pt'):
+        raise ValueError('Model A differs from genA provenance')
+    predictor=load_predictor(a)
+    pool=a.run/'pool'; ids=np.flatnonzero(np.load(a.run/'split/acn_split_mask_test.npy'))
+    parts={}
+    for start in range(0,len(ids),a.batch):
+        idx=ids[start:start+a.batch]
+        out=predictor.predict(array(pool,'Z')[idx],array(pool,'R')[idx])
+        for kind in ('sE','F','dENACR'):
+            for k,v in out[kind].items():
+                if not np.isfinite(v).all(): raise ValueError(f'Nonfinite {kind}{k}')
+                parts.setdefault(f'{kind}{k}',[]).append(v)
+    pred={k:np.concatenate(v) for k,v in parts.items()}
+    for k,v in pred.items():
+        if k.startswith('sE'): pred[k]=v.reshape(-1)
+    report={k:scores(v,array(pool,k)[ids],k.startswith('dENACR')) for k,v in pred.items()}
+    for p in PAIRS:
+        i,j=map(int,p); gap=array(pool,f'GAP{p}')[ids]
+        report[f'GAP{p}']=scores(pred[f'sE{j}']-pred[f'sE{i}'],gap)
+        key=f'dENACR{p}'; ref=array(pool,key)[ids]; v=pred[key]
+        report[f'norm_{p}']=scores(np.linalg.norm(v,axis=1),np.linalg.norm(ref,axis=1))
+        for lo,hi in [(0,.01),(.01,.1),(.1,1),(1,float('inf'))]:
+            mask=(np.abs(gap)>=lo)&(np.abs(gap)<hi)
+            report[f'{key}_gap_{lo}_{hi}']=scores(v[mask],ref[mask],True) if mask.any() else {'n':0}
+    np.savez(a.run/'test_predictions.npz',indices=ids,**pred)
+    write_json(a.run/'evaluation.json',report)
+
+
+def profile_case(a):
+    import torch
+    import hippynn
+    import unified_training as ut
+    if not torch.cuda.is_available(): raise RuntimeError('GPU profiling requires CUDA')
+    torch.manual_seed(42)
+    hippynn.custom_kernels.set_custom_kernels(False if a.backend=='False' else a.backend)
+    cfgpath=config(a,a.stage,a.batch,2)
+    cfg=ut.merge_and_resolve(ut.parse_cli_args(['--config_file',str(cfgpath)]),ut.parse_config_file(str(cfgpath)))
+    torch.backends.cuda.matmul.allow_tf32=cfg.allow_tf32
+    torch.backends.cudnn.allow_tf32=cfg.allow_tf32
+    _, states,pairs=ut.determine_states(cfg)
+    z=hippynn.graphs.inputs.SpeciesNode(db_name='Z'); r=hippynn.graphs.inputs.PositionsNode(db_name='R')
+    if cfg.needs_position_grad: r.requires_grad=True
+    net=ut.build_network(z,r,cfg.network_params,choice=1,l_max=cfg.l_max,n_max=cfg.n_max)
+    nodes=ut.build_graph_nodes(cfg,net,z,r,states,pairs)
+    loss,valid=ut.build_loss(cfg,nodes,net,states,pairs)
+    modules,info=hippynn.experiment.assemble_for_training(loss,valid)
+    model=modules.model.cuda(); lossmod=modules.loss.cuda()
+    pool=Path(cfg.data_dir)
+    # Include all partitions only to benchmark shapes, never to update saved checkpoints.
+    inputs=[torch.as_tensor(np.array(array(pool,k)[:a.batch]),device='cuda') for k in info['inputs']]
+    targets=[torch.as_tensor(np.array(array(pool,k)[:a.batch]),device='cuda') for k in info['targets']]
+    inputs=[x if not x.is_floating_point() else x.float() for x in inputs]
+    targets=[x if not x.is_floating_point() else x.float() for x in targets]
+    targets=[x[:,None] if x.ndim==1 else x for x in targets]
+    inputs=[x[:,None] if x.ndim==1 else x for x in inputs]
+    optim=torch.optim.AdamW(model.parameters(),lr=cfg.learning_rate)
+    times=[]
+    for step in range(7):
+        torch.cuda.synchronize(); start=time.perf_counter()
+        optim.zero_grad(set_to_none=True)
+        predicted=model(*[x.clone() for x in inputs])
+        value=lossmod(*predicted,*targets)[0]
+        if not torch.isfinite(value): raise ValueError('Nonfinite profile loss')
+        if a.mode=='train':
+            value.backward()
+            if step==0:
+                torch.save({'outputs':{n.name:x.detach().cpu() for n,x in zip(model.nodes_to_compute,predicted)},
+                    'gradients':{n:p.grad.detach().cpu() for n,p in model.named_parameters() if p.grad is not None}},
+                    a.run/f'parity_{a.stage}_{a.backend}_{a.batch}.pt')
+            optim.step()
+        torch.cuda.synchronize()
+        if step==1: torch.cuda.reset_peak_memory_stats()
+        if step>=2: times.append(time.perf_counter()-start)
+    torch.save([x.detach().cpu() for x in predicted],a.run/'profile_output.pt')
+    result=dict(stage=a.stage,backend=a.backend,batch=a.batch,mode=a.mode,
+        seconds=float(np.median(times)),peak_allocated=torch.cuda.max_memory_allocated(),
+        peak_reserved=torch.cuda.max_memory_reserved(),total=torch.cuda.get_device_properties(0).total_memory,
+        gpu=torch.cuda.get_device_name(),torch=torch.__version__,cuda=torch.version.cuda,
+        active_backend=hippynn.custom_kernels.CUSTOM_KERNELS_ACTIVE,
+        tensor_kernel=hippynn.custom_kernels.tensor_envsum.__module__,
+        invariant_kernel=hippynn.custom_kernels.hop_invariants.__module__)
+    write_json(a.run/'profile_case.json',result)
+
+
+def profile(a):
+    records=[]; candidates=[]
+    import torch
+    parity={}
+    for backend in ('False','triton'):
+        for batch in (1,2,4,8,16,32,64):
+            pair=[]
+            for mode in ('train','eval'):
+                log=a.run/f'profile_{a.stage}_{backend}_{batch}_{mode}.log'
+                cmd=[sys.executable,__file__,'profile-case','--run',str(a.run),'--stage',a.stage,
+                     '--batch',str(batch),'--backend',backend,'--mode',mode]
+                with log.open('w') as f:
+                    result=subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,
+                        env=dict(os.environ,HIPPYNN_USE_CUSTOM_KERNELS=backend))
+                if result.returncode:
+                    text=log.read_text()
+                    if 'out of memory' not in text.lower(): raise RuntimeError(f'Profile failed: {log}')
+                    records.append(dict(backend=backend,batch=batch,mode=mode,result='oom')); break
+                record=json.loads((a.run/'profile_case.json').read_text()); records.append(record); pair.append(record)
+            write_json(a.run/f'profile_{a.stage}_cases.json',records)
+            if backend=='triton' and len(pair)==2 and (a.run/f'parity_{a.stage}_False_{batch}.pt').exists():
+                reference=torch.load(a.run/f'parity_{a.stage}_False_{batch}.pt',weights_only=True)
+                optimized=torch.load(a.run/f'parity_{a.stage}_triton_{batch}.pt',weights_only=True)
+                try:
+                    for key in ('outputs','gradients'):
+                        if reference[key].keys()!=optimized[key].keys(): raise AssertionError('Mismatched graph')
+                        for name,x in reference[key].items():
+                            torch.testing.assert_close(x,optimized[key][name],atol=1e-4,rtol=1e-4)
+                    parity[batch]=True
+                except AssertionError as exc:
+                    parity[batch]=False
+                    write_json(a.run/f'parity_failure_{a.stage}_{batch}.json',{'error':str(exc)})
+            if (backend=='False' or parity.get(batch,parity.get(1,False))) and len(pair)==2 and max(r['peak_reserved']/r['total'] for r in pair)<=.8:
+                candidates.append(dict(backend=backend,batch=batch,seconds=sum(r['seconds'] for r in pair)/batch))
+    if not candidates: raise RuntimeError('No batch fits with 20% memory headroom')
+    # Correctness is qualified by upstream kernel tests before selecting Triton.
+    best=min(candidates,key=lambda x:x['seconds'])
+    write_json(a.run/f'profile_{a.stage}.json',best)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('command',choices=['prepare','subset','profile','profile-case','train','gena','evaluate'])
+    p.add_argument('--run',type=Path,required=True)
+    p.add_argument('--data',type=Path)
+    p.add_argument('--stage',choices=['A','B'],default='A')
+    p.add_argument('--epochs',type=int,default=300)
+    p.add_argument('--batch',type=int,default=1)
+    p.add_argument('--device',default='cuda')
+    p.add_argument('--backend',default='triton')
+    p.add_argument('--mode',choices=['train','eval'],default='train')
+    p.add_argument('--resume',action='store_true')
+    a=p.parse_args(); a.run=a.run.resolve(); a.run.mkdir(parents=True,exist_ok=True)
+    globals()[a.command.replace('-','_')](a)
+
+
+if __name__=='__main__': main()

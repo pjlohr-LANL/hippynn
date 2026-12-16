@@ -55,7 +55,7 @@ import torch
 import hippynn  # type: ignore[import]
 from hippynn import plotting  # type: ignore[import]
 from hippynn.experiment import setup_training, train_model  # type: ignore[import]
-from hippynn.experiment.serialization import (  # type: ignore[import]
+from hippynn.experiment.checkpoints import (  # type: ignore[import]
     load_checkpoint,
     load_checkpoint_from_cwd,
 )

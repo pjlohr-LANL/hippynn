@@ -85,7 +85,7 @@ import torch
 import hippynn  # type: ignore[import]
 from hippynn import plotting  # type: ignore[import]
 from hippynn.experiment import setup_training, train_model  # type: ignore[import]
-from hippynn.experiment.serialization import (  # type: ignore[import]
+from hippynn.experiment.checkpoints import (  # type: ignore[import]
     load_checkpoint,
     load_checkpoint_from_cwd,
 )
@@ -2445,7 +2445,7 @@ def save_training_summary(
     )
     summary["Loss"] = metric_tracker.best_metric_values["valid"]["Loss"]
 
-    with open("training_summary.json", "w") as out:
+    with open(os.path.join(output_dirname, "training_summary.json"), "w") as out:
         json.dump(summary, out, indent=4)
 
     print(f"\n{'=' * 72}")

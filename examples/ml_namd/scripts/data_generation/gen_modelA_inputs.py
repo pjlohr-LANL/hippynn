@@ -61,7 +61,7 @@ for _n in dir(unified_training):
     if not _n.startswith("__"):
         setattr(_M, _n, getattr(unified_training, _n))
 from hippynn.graphs import GraphModule
-from hippynn.experiment.serialization import load_model_from_cwd
+from hippynn.experiment.checkpoints import load_model_from_cwd
 
 PAIRS = [(1, 2), (1, 3), (2, 3)]
 
@@ -76,7 +76,7 @@ def _require(name):
 
 def main():
     ap = argparse.ArgumentParser(description="genA: write Model-A-predicted GDV/GAP for Model B training.")
-    ap.add_argument("--tautomer", required=True, choices=["enol", "keto"])
+    ap.add_argument("--tautomer", required=True, choices=["enol", "keto", "cpp9"])
     ap.add_argument("--device", default="auto")
     ap.add_argument("--n-frames", type=int, default=0)
     ap.add_argument("--chunk", type=int, default=250)
@@ -90,8 +90,9 @@ def main():
     states = sorted({s for p in PAIRS for s in p})   # {1,2,3} for {12,13,23}
     print(f"[genA] TRAIN={TRAIN}\n[genA] MODELA_DIR={MODEL}\n[genA] DATA_DIR={DATA}\n[genA] MODELB_OUT={OUT}", flush=True)
 
-    os.chdir(MODEL)
-    model = load_model_from_cwd()
+    from hippynn.tools import active_directory
+    with active_directory(MODEL):
+        model = load_model_from_cwd()
 
     def inp(kind):
         for n in model.input_nodes:
@@ -113,13 +114,14 @@ def main():
     fdtype = next(p.dtype for p in pruned.parameters() if p.is_floating_point())
 
     R = np.load(f"{DATA}/acn_R.npy"); Z = np.load(f"{DATA}/acn_Z.npy")
+    n_atoms = R.shape[1]
     N = R.shape[0] if a.n_frames == 0 else min(a.n_frames, R.shape[0])
     R, Z = R[:N], (Z[:N] if Z.ndim == 2 else np.tile(Z, (N, 1)))
     print(f"[{t}] dev={dev} N={N} states={states} chunk={a.chunk} fdtype={fdtype}", flush=True)
 
     ns = len(states)
     sE = {s: np.empty(N) for s in states}
-    F = {s: np.empty((N, 15, 3)) for s in states}
+    F = {s: np.empty((N, n_atoms, 3)) for s in states}
     for c in range(0, N, a.chunk):
         e = min(c + a.chunk, N)
         Zt = torch.as_tensor(Z[c:e], dtype=torch.long, device=dev)
@@ -127,7 +129,7 @@ def main():
         out = pruned(Zt, Rt)
         for k, s in enumerate(states):
             sE[s][c:e] = out[k].detach().cpu().numpy().reshape(-1)
-            F[s][c:e] = out[ns + k].detach().cpu().numpy().reshape(-1, 15, 3)
+            F[s][c:e] = out[ns + k].detach().cpu().numpy().reshape(-1, n_atoms, 3)
         print(f"  frames {c}-{e}", flush=True)
 
     for i, j in PAIRS:

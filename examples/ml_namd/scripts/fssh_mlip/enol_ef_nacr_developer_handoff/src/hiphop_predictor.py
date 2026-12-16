@@ -113,7 +113,7 @@ class HiphopPredictor:
         import direct_nacr_head_v2  # noqa: F401
 
         import torch
-        from hippynn.experiment.serialization import load_model_from_cwd
+        from hippynn.experiment.checkpoints import load_model_from_cwd
         from hippynn.graphs import GraphModule
         from hippynn.tools import active_directory
         self._torch = torch

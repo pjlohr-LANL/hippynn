@@ -85,7 +85,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # handoff: head modules sit beside this script
 import direct_nacr_head_v2  # noqa: F401,E402
 
-from hippynn.experiment.serialization import load_model_from_cwd  # noqa: E402
+from hippynn.experiment.checkpoints import load_model_from_cwd  # noqa: E402
 from hippynn.graphs import GraphModule  # noqa: E402
 from hippynn.tools import active_directory  # noqa: E402
 
