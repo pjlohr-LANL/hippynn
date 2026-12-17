@@ -1,8 +1,8 @@
 # CPP9 V4: multistate energies/forces and scaled couplings
 
-This workflow combines LANL development (`b18fd5af3af02f91148481625ea46377a312453e`)
+This workflow combines LANL development (including `9349b20`, PR #217)
 with PR #214 (`6f22d17176ffa863e2eb72fb1a1c73ed321eabe2`). It retains development's
-Triton tensor-message-passing and polynomial-invariant kernels. The original
+Triton indexmul, tensor-message-passing, and generated polynomial-invariant kernels. The original
 `ml_namd` branch is preserved.
 
 Model A learns S0–S3 energies and forces. Frozen A predictions supply GAP/GDV inputs
@@ -66,10 +66,16 @@ uses the full prepared pool, at most 300 epochs, patience 50, HIP-HOP145, and th
 baseline learning rate, cutoffs, regularization, and phase-insensitive coupling loss.
 
 Jobs first run the CPP unit tests and upstream kernel tests, then profile batches 1,2,4,8,16,32,64 in fresh
-processes for PyTorch and Triton. Profiling uses real model/loss/optimizer steps and
+processes for raw PyTorch/postmix and Triton with both postmix and premix.
+Triton uses the recommended `triton_indexmul` tensor and `triton_codegen` polynomial
+implementations when available; selected implementations are recorded per family.
+The profiler chooses the interaction order using training and evaluation timing,
+rather than upstream auto-scheduling, which times only the forward pass. Profiling uses real model/loss/optimizer steps and
 force-bearing evaluation. Forward outputs and parameter gradients are compared
 before selecting Triton (float32 atol/rtol 1e-4). The fastest safe batch is chosen
-with at least 20% reserved-memory headroom for both train/eval. Larger optimized
+with at least 20% reserved-memory headroom for both train/eval. The chosen
+schedule is passed explicitly to training. A 5x speedup is a workload-dependent
+possibility, not an established CPP9 measurement. Larger optimized
 batches without a fitting reference counterpart require successful batch-1 parity.
 Evaluation and scheduler maximum batch sizes are explicitly capped. genA uses a
 qualified reference-backend batch because that script runs without custom kernels.

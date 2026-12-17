@@ -20,6 +20,27 @@ for directory in (HANDOFF, TOOLS, TRAIN):
 PAIRS = ('12', '13', '23')
 
 
+def kernel_env(backend, schedule='postmix'):
+    env=dict(os.environ,HIPPYNN_USE_CUSTOM_KERNELS=backend,
+             HIPPYNN_INTERACTION_SCHEDULE=schedule,HIPPYNN_TRITON_AUTOTUNE='fast')
+    accelerated=backend not in ('False','pytorch')
+    for family in ('ENV','TENSOR_ENV','INDEXMUL','POLYNOMIAL'):
+        env[f'HIPPYNN_USE_{family}_KERNELS']='auto' if accelerated else ('pytorch_raw' if family=='ENV' else 'pytorch')
+    return env
+
+
+def kernel_selection(hippynn):
+    from hippynn.custom_kernels.registry import (MessagePassingKernels, TensorMessagePassingKernels,
+                                                 IndexMulKernels, PolynomialKernels)
+    backend=hippynn.custom_kernels.CUSTOM_KERNELS_ACTIVE
+    result={}
+    for family in (MessagePassingKernels,TensorMessagePassingKernels,IndexMulKernels,PolynomialKernels):
+        selected=family.select_implementation(backend)
+        result[family.setting]=[name for name in family.get_available_implementations()
+                               if family.get_implementation(name) is selected]
+    return result
+
+
 def write_json(path, obj):
     Path(path).write_text(json.dumps(obj, indent=2) + '\n')
 
@@ -246,7 +267,7 @@ def train(a):
         with cfg.open('a') as f: f.write('restart = true\n')
     command=[sys.executable,str(TOOLS/'run_train_rndsplit.py'),'--config_file',str(cfg),
         '--trainer-dir',str(TRAIN),'--tools-dir',str(TOOLS),'--reuse-masks-from',str(a.run/'split')]
-    env=dict(os.environ,HIPPYNN_USE_CUSTOM_KERNELS=profile['backend'])
+    env=kernel_env(profile['backend'],profile['schedule'])
     if a.stage=='B':
         stamp=json.loads((a.run/'genA_pool/genA_source.json').read_text())
         if stamp['best_model_sha256']!=digest(a.run/'A/model/best_model.pt'):
@@ -262,7 +283,8 @@ def gena(a):
           and r.get('peak_reserved',float('inf')) <= .8*r.get('total',0)]
     if not safe: raise RuntimeError('No qualified PyTorch batch for genA')
     a.batch=min(safe,key=lambda r:r['seconds']/r['batch'])['batch']
-    env=dict(os.environ,MODELA_DIR=str(a.run/'A/model'),DATA_DIR=str(a.run/'pool'),
+    env=kernel_env('False')
+    env.update(MODELA_DIR=str(a.run/'A/model'),DATA_DIR=str(a.run/'pool'),
         MODELB_OUT=str(a.run/'genA_pool'),GENA_TRAIN_DIR=str(TRAIN))
     subprocess.run([sys.executable,str(ROOT/'scripts/data_generation/gen_modelA_inputs.py'),
         '--tautomer','cpp9','--chunk',str(a.batch),'--device',a.device],env=env,check=True)
@@ -289,7 +311,7 @@ def scores(pred, ref, phase=False):
 
 
 def evaluate(a):
-    os.environ['HIPPYNN_USE_CUSTOM_KERNELS']='False'
+    os.environ.update(kernel_env('False'))
     stamp=json.loads((a.run/'genA_pool/genA_source.json').read_text())
     b_stamp=json.loads((a.run/'B/model/model_a_source.json').read_text())
     if b_stamp['best_model_sha256']!=stamp['best_model_sha256']: raise ValueError('B was trained with another A')
@@ -342,6 +364,7 @@ def profile_case(a):
     import unified_training as ut
     if not torch.cuda.is_available(): raise RuntimeError('GPU profiling requires CUDA')
     torch.manual_seed(42)
+    hippynn.settings.INTERACTION_SCHEDULE=a.schedule
     hippynn.custom_kernels.set_custom_kernels(False if a.backend=='False' else a.backend)
     cfgpath=config(a,a.stage,a.batch,2)
     cfg=ut.merge_and_resolve(ut.parse_cli_args(['--config_file',str(cfgpath)]),ut.parse_config_file(str(cfgpath)))
@@ -376,45 +399,46 @@ def profile_case(a):
             if step==0:
                 torch.save({'outputs':{n.name:x.detach().cpu() for n,x in zip(model.nodes_to_compute,predicted)},
                     'gradients':gradient_snapshot(model)},
-                    a.run/f'parity_{a.stage}_{a.backend}_{a.batch}.pt')
+                    a.run/f'parity_{a.stage}_{a.backend}_{a.schedule}_{a.batch}.pt')
             optim.step()
         torch.cuda.synchronize()
         if step==1: torch.cuda.reset_peak_memory_stats()
         if step>=2: times.append(time.perf_counter()-start)
     torch.save([x.detach().cpu() for x in predicted],a.run/'profile_output.pt')
-    result=dict(stage=a.stage,backend=a.backend,batch=a.batch,mode=a.mode,
+    result=dict(stage=a.stage,backend=a.backend,schedule=a.schedule,batch=a.batch,mode=a.mode,
         seconds=float(np.median(times)),peak_allocated=torch.cuda.max_memory_allocated(),
         peak_reserved=torch.cuda.max_memory_reserved(),total=torch.cuda.get_device_properties(0).total_memory,
         gpu=torch.cuda.get_device_name(),torch=torch.__version__,cuda=torch.version.cuda,
         active_backend=hippynn.custom_kernels.CUSTOM_KERNELS_ACTIVE,
         tensor_kernel=hippynn.custom_kernels.tensor_envsum.__module__,
-        invariant_kernel=hippynn.custom_kernels.hop_invariants.__module__)
+        invariant_kernel=hippynn.custom_kernels.hop_invariants.__module__,
+        kernel_families=kernel_selection(hippynn))
     write_json(a.run/'profile_case.json',result)
 
 
 def profile(a):
     records=[]; candidates=[]
     import torch
-    parity={}
-    for backend in ('False','triton'):
+    for backend,schedule in [('False','postmix'),('triton','postmix'),('triton','premix')]:
+        parity={}
         for batch in (1,2,4,8,16,32,64):
             pair=[]
             for mode in ('train','eval'):
-                log=a.run/f'profile_{a.stage}_{backend}_{batch}_{mode}.log'
+                log=a.run/f'profile_{a.stage}_{backend}_{schedule}_{batch}_{mode}.log'
                 cmd=[sys.executable,__file__,'profile-case','--run',str(a.run),'--stage',a.stage,
-                     '--batch',str(batch),'--backend',backend,'--mode',mode]
+                     '--batch',str(batch),'--backend',backend,'--schedule',schedule,'--mode',mode]
                 with log.open('w') as f:
-                    result=subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,
-                        env=dict(os.environ,HIPPYNN_USE_CUSTOM_KERNELS=backend))
+                    result=subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,env=kernel_env(backend,schedule))
                 if result.returncode:
                     text=log.read_text()
                     if 'out of memory' not in text.lower(): raise RuntimeError(f'Profile failed: {log}')
-                    records.append(dict(backend=backend,batch=batch,mode=mode,result='oom')); break
+                    records.append(dict(backend=backend,schedule=schedule,batch=batch,mode=mode,result='oom')); break
                 record=json.loads((a.run/'profile_case.json').read_text()); records.append(record); pair.append(record)
             write_json(a.run/f'profile_{a.stage}_cases.json',records)
-            if backend=='triton' and len(pair)==2 and (a.run/f'parity_{a.stage}_False_{batch}.pt').exists():
-                reference=torch.load(a.run/f'parity_{a.stage}_False_{batch}.pt',weights_only=True)
-                optimized=torch.load(a.run/f'parity_{a.stage}_triton_{batch}.pt',weights_only=True)
+            ref_path=a.run/f'parity_{a.stage}_False_postmix_{batch}.pt'
+            if backend=='triton' and len(pair)==2 and ref_path.exists():
+                reference=torch.load(ref_path,weights_only=True)
+                optimized=torch.load(a.run/f'parity_{a.stage}_{backend}_{schedule}_{batch}.pt',weights_only=True)
                 try:
                     for key in ('outputs','gradients'):
                         if reference[key].keys()!=optimized[key].keys(): raise AssertionError('Mismatched graph')
@@ -423,12 +447,13 @@ def profile(a):
                     parity[batch]=True
                 except AssertionError as exc:
                     parity[batch]=False
-                    write_json(a.run/f'parity_failure_{a.stage}_{batch}.json',{'error':str(exc)})
+                    write_json(a.run/f'parity_failure_{a.stage}_{schedule}_{batch}.json',{'error':str(exc)})
             if (backend=='False' or parity.get(batch,parity.get(1,False))) and len(pair)==2 and max(r['peak_reserved']/r['total'] for r in pair)<=.8:
-                candidates.append(dict(backend=backend,batch=batch,seconds=sum(r['seconds'] for r in pair)/batch))
+                candidates.append(dict(backend=backend,schedule=schedule,batch=batch,
+                                       seconds=sum(r['seconds'] for r in pair)/batch))
     if not candidates: raise RuntimeError('No batch fits with 20% memory headroom')
-    # Correctness is qualified by upstream kernel tests before selecting Triton.
     best=min(candidates,key=lambda x:x['seconds'])
+    best['source_commit']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     write_json(a.run/f'profile_{a.stage}.json',best)
 
 
@@ -442,6 +467,7 @@ def main():
     p.add_argument('--batch',type=int,default=1)
     p.add_argument('--device',default='cuda')
     p.add_argument('--backend',default='triton')
+    p.add_argument('--schedule',choices=['postmix','premix'],default='postmix')
     p.add_argument('--mode',choices=['train','eval'],default='train')
     p.add_argument('--resume',action='store_true')
     a=p.parse_args(); a.run=a.run.resolve(); a.run.mkdir(parents=True,exist_ok=True)

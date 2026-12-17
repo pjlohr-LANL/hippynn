@@ -22,6 +22,15 @@ class WorkflowTests(unittest.TestCase):
             np.testing.assert_array_equal(mask,w.grouped_masks(R,gap)[key])
         np.testing.assert_array_equal(sum(m.astype(int) for m in masks.values()),1)
 
+    def test_kernel_environment_is_explicit(self):
+        reference=w.kernel_env('False')
+        self.assertEqual(reference['HIPPYNN_USE_ENV_KERNELS'],'pytorch_raw')
+        self.assertEqual(reference['HIPPYNN_USE_POLYNOMIAL_KERNELS'],'pytorch')
+        optimized=w.kernel_env('triton','premix')
+        self.assertEqual(optimized['HIPPYNN_INTERACTION_SCHEDULE'],'premix')
+        self.assertEqual(optimized['HIPPYNN_USE_POLYNOMIAL_KERNELS'],'auto')
+        self.assertEqual(optimized['HIPPYNN_USE_INDEXMUL_KERNELS'],'auto')
+
     def test_phase_scores(self):
         truth=np.arange(24).reshape(2,12)
         self.assertEqual(w.scores(-truth,truth,True)['rmse'],0)
@@ -112,7 +121,20 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(value))
             value.backward()
             self.assertTrue(any(p.grad is not None for p in modules.model.parameters()))
-            self.assertTrue(w.gradient_snapshot(modules.model))
+            reference=w.gradient_snapshot(modules.model)
+            self.assertTrue(reference)
+            old_schedule=hippynn.settings.INTERACTION_SCHEDULE
+            try:
+                hippynn.settings.INTERACTION_SCHEDULE='premix'
+                modules.model.zero_grad(set_to_none=True)
+                mixed=modules.model(*[data[k] for k in info['inputs']])
+                torch.testing.assert_close(mixed,output,atol=1e-4,rtol=1e-4)
+                mixed_loss=modules.loss(*mixed,*[data[k] for k in info['targets']])[0]
+                mixed_loss.backward()
+                torch.testing.assert_close(w.gradient_snapshot(modules.model),reference,atol=1e-4,rtol=1e-4)
+                self.assertTrue(all(w.kernel_selection(hippynn).values()))
+            finally:
+                hippynn.settings.INTERACTION_SCHEDULE=old_schedule
 
     def test_gdv_generalizes_preserves_legacy(self):
         # The helper depends only on NumPy, so isolate it from optional model imports.
