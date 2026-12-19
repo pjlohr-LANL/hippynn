@@ -1,10 +1,13 @@
-"""Time AcAc-shaped HIP-HOP inference with synthetic coordinates and random weights.
+"""Benchmark AcAc-shaped HIP-HOP models with synthetic coordinates and random weights.
 
 Run from the repository root with PYTHONPATH=. and opt_einsum installed.
 This checks numerical agreement within a backend. It does not simulate hops.
+Memory comparisons use the current fused vector scatter for both bond contractions.
+The autograd baseline reproduces the original gradient settings only.
 """
 
 import argparse
+import gc
 import statistics
 import time
 
@@ -34,7 +37,25 @@ def measure(fn, device, repeats):
     return statistics.median(times)
 
 
-def benchmark(batch, device, dtype, repeats, check_pytorch=False):
+def measure_memory(fn, label, batch, device, repeats):
+    """Measure live allocations with both networks resident. Reserved memory includes the allocator cache."""
+    fn()  # Warm up kernels and any cached tables before resetting the peak.
+    gc.collect()
+    torch.cuda.synchronize(device)
+    for repeat in range(1, repeats + 1):
+        start = torch.cuda.memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        output = fn()
+        torch.cuda.synchronize(device)
+        peak = torch.cuda.max_memory_allocated(device)
+        reserved = torch.cuda.max_memory_reserved(device)
+        del output
+        mib = 1024 ** 2
+        print(f"batch={batch} {label} repeat={repeat} MiB: start={start/mib:.3f} peak={peak/mib:.3f} "
+              f"extra={(peak-start)/mib:.3f} reserved={reserved/mib:.3f}", flush=True)
+
+
+def benchmark(batch, device, dtype, repeats, check_pytorch=False, *, memory=False, backward=False):
     torch.manual_seed(214)
     radial = dict(dist_soft_min=0.7, dist_soft_max=5.67638290906325, dist_hard_max=11.833504244685173)
 
@@ -84,14 +105,20 @@ def benchmark(batch, device, dtype, repeats, check_pytorch=False):
     gdvs = [(force[:, a - 1].double() - force[:, b - 1].double()).float().to(dtype).flatten(1) for a, b in pairs]
     gaps = [energy[:, b] - energy[:, a] for a, b in pairs]
 
-    @torch.no_grad()
-    def run_b(contraction):
-        args = inputs(xyz)
-        layers = model_b(*args)
-        return [
-            head(layers, *args[1:], xyz, system, atom, gdv, gap, contraction=contraction)
-            for head, gdv, gap in zip(couplings, gdvs, gaps, strict=True)
-        ]
+    def run_b(contraction, *, track_coords=False, train=False):
+        with torch.set_grad_enabled(track_coords or train):
+            r = xyz.detach().requires_grad_(True) if track_coords else xyz
+            args = inputs(r)
+            layers = model_b(*args)
+            results = [
+                head(layers, *args[1:], r, system, atom, gdv, gap, contraction=contraction)
+                for head, gdv, gap in zip(couplings, gdvs, gaps, strict=True)
+            ]
+            if train:
+                sum(x.square().mean() for x in results).backward()
+                for module in (model_b, *couplings):
+                    module.zero_grad(set_to_none=True)
+            return [x.detach() for x in results] if track_coords or train else results
 
     candidate_b = run_b("premix")
     torch.testing.assert_close(candidate_b, run_b("einsum"), **tolerance)
@@ -108,6 +135,26 @@ def benchmark(batch, device, dtype, repeats, check_pytorch=False):
             custom_kernels.set_custom_kernels(backend)
             custom_kernels.clear_caches()
         print(f"batch={batch} A and B agree with PyTorch", flush=True)
+    if memory:
+        torch.testing.assert_close(candidate_b, run_b("einsum", track_coords=True), **tolerance)
+        del candidate_b, old, energy, force
+
+        def profile(label, fn):
+            measure_memory(fn, label, batch, device, repeats)
+
+        profile("A_four_gradients", lambda: run_a(True))
+        profile("A_three_inference", run_a)
+        profile("B_einsum_autograd", lambda: run_b("einsum", track_coords=True))
+        profile("B_einsum_no_grad", lambda: run_b("einsum"))
+        profile("B_premix_no_grad", lambda: run_b("premix"))
+        if backward:
+            for module in (model_b, *couplings):
+                module.train()
+            torch.testing.assert_close(run_b("einsum", train=True), run_b("premix", train=True), **tolerance)
+            profile("B_backward_einsum", lambda: run_b("einsum", train=True))
+            profile("B_backward_premix", lambda: run_b("premix", train=True))
+        return
+
     for name, baseline, candidate in (
         ("A: four training gradients / three inference gradients", lambda: run_a(True), run_a),
         ("B: einsum / premix", lambda: run_b("einsum"), lambda: run_b("premix")),
@@ -122,9 +169,17 @@ if __name__ == "__main__":
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--dtype", choices=["float32", "float64"], default="float64")
     parser.add_argument("--batch", type=int, nargs="+", default=[1])
-    parser.add_argument("--repeats", type=int, default=10)
+    parser.add_argument("--repeats", type=int, help="Measured calls per variant (default 10 for timing, 2 for memory)")
+    parser.add_argument("--memory", action="store_true", help="Measure peak GPU allocations instead of timings")
+    parser.add_argument("--backward", action="store_true", help="Include Model B forward and backward without an optimizer in --memory mode")
     parser.add_argument("--check-pytorch", action="store_true", help="Also check against the PyTorch backend")
     args = parser.parse_args()
+    if args.memory and args.device != "cuda":
+        parser.error("--memory requires --device cuda")
+    if args.backward and not args.memory:
+        parser.error("--backward requires --memory")
+    if args.repeats is None:
+        args.repeats = 2 if args.memory else 10
     if min(args.batch) < 1 or args.repeats < 1:
         parser.error("Batch sizes and repeats must be positive")
     import torch.backends.opt_einsum as opt_einsum
@@ -135,4 +190,9 @@ if __name__ == "__main__":
     print(torch.__version__, custom_kernels.CUSTOM_KERNELS_ACTIVE, args.dtype,
           torch.cuda.get_device_name() if device.type == "cuda" else "CPU", flush=True)
     for batch in args.batch:
-        benchmark(batch, device, getattr(torch, args.dtype), args.repeats, args.check_pytorch)
+        benchmark(batch, device, getattr(torch, args.dtype), args.repeats, args.check_pytorch,
+                  memory=args.memory, backward=args.backward)
+        if args.memory:
+            gc.collect()
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()

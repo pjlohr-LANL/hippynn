@@ -54,6 +54,46 @@ batch after warmup. Record the commit, GPU, software versions and backend.
 These timings exclude neighbor-list construction, file transfers, propagation
 and hopping. They cannot establish population agreement or total trajectory speed.
 
+## Measure GPU memory
+
+Run each backend and dtype in its own process. The two commands below measure
+inference and add a separate forward and backward comparison for Model B.
+
+```bash
+export HIPPYNN_USE_CUSTOM_KERNELS=triton
+python examples/ml_namd/tools/benchmark_excited.py --device cuda --memory \
+    --dtype float64 --batch 1 16 64 256 --repeats 2
+python examples/ml_namd/tools/benchmark_excited.py --device cuda --memory --backward \
+    --dtype float32 --batch 16 64 --repeats 2
+```
+
+The [recorded measurements](peak_memory.csv) used commit `f48e508` on an AMD
+Instinct MI250X with PyTorch 2.15.0 and ROCm 7.14. Both models were resident.
+Each entry reports a stage in isolation, with the maximum allocated tensor
+memory over two synchronized repeats after warmup. Do not add the peaks.
+Reserved memory includes cached blocks from earlier stages in the process.
+
+| FP64 Triton batch | A original (MiB) | A inference (MiB) | B original (MiB) | B einsum without gradients (MiB) | B premix without gradients (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 114 | 95 | 206 | 107 | 99 |
+| 16 | 487 | 154 | 1,235 | 189 | 105 |
+| 64 | 1,701 | 380 | 4,532 | 451 | 147 |
+| 256 | 6,539 | 1,323 | 17,669 | 1,496 | 330 |
+
+Model A uses the same comparison as the timing benchmark. Model B's original
+column includes the autograd graph built by the original predictor. The final
+two columns isolate the contraction order with gradients disabled. At batch
+256 the PyTorch backend peaked at 2,618 MiB for both of those contractions.
+Triton can read the projected atom features directly without gathering a
+large table for every edge.
+
+Model B forward and backward at batch 64 peaked at 2,538 versus 413 MiB in
+FP32 and 5,083 versus 705 MiB in FP64 with Triton. These runs used a synthetic
+mean-square loss and excluded optimizer state. The recorded original head
+was from PR #214 (`6f22d17`). The benchmark above uses the current head for
+both contraction orders, including the combined edge reduction, so its
+reference peak can differ from the archived measurement.
+
 ## Use the interfaces
 
 * `hippynn.layers.excited.multistate_forces(energies, positions, states=[1, 2, 3], create_graph=False)`
