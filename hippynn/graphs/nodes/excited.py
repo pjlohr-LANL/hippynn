@@ -56,15 +56,17 @@ class NACRNode(AutoModule, SingleNode):
 class NACRMultiStateNode(AutoModule, SingleNode):
     """
     Compute the non-adiabatic coupling vector multiplied by the energy difference
-    between all pairs of states.
+    between selected states. For example, pass
+    ``module_kwargs={"n_target": 4, "pairs": [(1, 2), (1, 3)]}`` to compute
+    just those two pairs in that order. Indices start at zero and refer to
+    the same columns of the charge and energy tensors.
     """
 
     input_names = "charges", "coordinates", "energies"
     auto_module_class = excited_layers.NACRMultiState
 
     def __init__(self, name, parents, module="auto", module_kwargs=None, **kwargs):
-        """Automatically build the node for calculating NACR * ΔE between all pairs of
-        states.
+        """Automatically build the node for calculating NACR * ΔE.
 
         :param name: name of the node
         :type name: str
@@ -73,8 +75,8 @@ class NACRMultiStateNode(AutoModule, SingleNode):
         :type parents: Tuple
         :param module: _description_, defaults to "auto"
         :type module: str, optional
-        :param module_kwargs: keyword arguments passed to the corresponding layer,
-            defaults to None
+        :param module_kwargs: arguments for :class:`hippynn.layers.excited.NACRMultiState`.
+            Omit ``pairs`` for all pairs. Set ``create_graph=False`` for inference only.
         :type module_kwargs: dict, optional
         """
 
