@@ -175,8 +175,9 @@ modules the graph references must be importable **before** `torch.load`:
   driver `--nacr-pairs`, and any analysis. S0 is never a coupling pair here.
 - **Frame alignment.** GDV/GAP must be built from the same rows (same frame order) as the dENACR target
   and R/Z, or the branching-plane inputs will not correspond to the target.
-- **Custom kernels.** For float64 MD/inference, custom kernels are disabled
-  (`HIPPYNN_USE_CUSTOM_KERNELS=False`); this is expected and costs nothing at 15 atoms.
+- **Custom kernels.** The reference examples default to `HIPPYNN_USE_CUSTOM_KERNELS=False`.
+  For the current checkout, [compare backends and verify numerical agreement](excited_state_performance.md)
+  before selecting another backend.
 
 ## 8. Verify before a big run
 

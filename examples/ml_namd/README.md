@@ -5,9 +5,9 @@ nonadiabatic excited-state molecular dynamics (NA-ESMD), in particular fewest-sw
 powered by MLIPs (FSSH@MLIP), benchmarked against a semiempirical AM1/CIS FSSH@PYSEQM reference. Applied
 to the enol and keto tautomers of acetylacetone, and designed to generalize to other molecules/datasets.
 
-This folder lives inside a working copy of [lanl/hippynn](https://github.com/lanl/hippynn). The
-surrounding repository is HIPPYNN itself; everything project-specific is kept here under `examples/ml_namd/` so it
-stays cleanly separable from the upstream library (objective: eventually merge selected features upstream).
+For the current HIPPYNN checkout, start with [excited-state tests and benchmarks](docs/excited_state_performance.md).
+These run without downloading data or installing PySEQM. The [original environment](docs/installation_and_environment.md)
+is documented separately for reproducing the reference calculations.
 
 ## The pipeline at a glance
 
@@ -42,10 +42,9 @@ Ajay Khanna and Tomas Karella (LANL, Sergei Tretiak group).
 - Merge the MLIP-for-NAMD features into HIPPYNN and keep them maintained upstream.
 
 ## Repository provenance
-- Upstream: `lanl/hippynn`, branch `development` (base of this copy).
-- The `upstream` git remote points at `lanl/hippynn` for future syncing and pull requests.
-- Upstream integration is proposed in [lanl/hippynn#214](https://github.com/lanl/hippynn/pull/214)
-  (base branch `development`).
+The initial example comes from [lanl/hippynn#214](https://github.com/lanl/hippynn/pull/214),
+commit `6f22d17`. The current checkout also includes optional bond contractions,
+state-selective derivatives and an on-device interface to the composed predictor.
 
 ## Layout
 ```

@@ -34,7 +34,7 @@ def measure(fn, device, repeats):
     return statistics.median(times)
 
 
-def benchmark(batch, device, dtype, repeats):
+def benchmark(batch, device, dtype, repeats, check_pytorch=False):
     torch.manual_seed(214)
     radial = dict(dist_soft_min=0.7, dist_soft_max=5.67638290906325, dist_hard_max=11.833504244685173)
 
@@ -93,7 +93,21 @@ def benchmark(batch, device, dtype, repeats):
             for head, gdv, gap in zip(couplings, gdvs, gaps, strict=True)
         ]
 
-    torch.testing.assert_close(run_b("premix"), run_b("einsum"), **tolerance)
+    candidate_b = run_b("premix")
+    torch.testing.assert_close(candidate_b, run_b("einsum"), **tolerance)
+    if check_pytorch:
+        # Reuse the same inputs and parameters. Isolate B by holding A's
+        # GDVs and gaps fixed between the two backend evaluations.
+        backend = custom_kernels.CUSTOM_KERNELS_ACTIVE
+        try:
+            custom_kernels.set_custom_kernels("pytorch")
+            custom_kernels.clear_caches()
+            torch.testing.assert_close((energy, force), run_a(reference=True), **tolerance)
+            torch.testing.assert_close(candidate_b, run_b("einsum"), **tolerance)
+        finally:
+            custom_kernels.set_custom_kernels(backend)
+            custom_kernels.clear_caches()
+        print(f"batch={batch} A and B agree with PyTorch", flush=True)
     for name, baseline, candidate in (
         ("A: four training gradients / three inference gradients", lambda: run_a(True), run_a),
         ("B: einsum / premix", lambda: run_b("einsum"), lambda: run_b("premix")),
@@ -109,6 +123,7 @@ if __name__ == "__main__":
     parser.add_argument("--dtype", choices=["float32", "float64"], default="float64")
     parser.add_argument("--batch", type=int, nargs="+", default=[1])
     parser.add_argument("--repeats", type=int, default=10)
+    parser.add_argument("--check-pytorch", action="store_true", help="Also check against the PyTorch backend")
     args = parser.parse_args()
     if min(args.batch) < 1 or args.repeats < 1:
         parser.error("Batch sizes and repeats must be positive")
@@ -120,4 +135,4 @@ if __name__ == "__main__":
     print(torch.__version__, custom_kernels.CUSTOM_KERNELS_ACTIVE, args.dtype,
           torch.cuda.get_device_name() if device.type == "cuda" else "CPU", flush=True)
     for batch in args.batch:
-        benchmark(batch, device, getattr(torch, args.dtype), args.repeats)
+        benchmark(batch, device, getattr(torch, args.dtype), args.repeats, args.check_pytorch)
