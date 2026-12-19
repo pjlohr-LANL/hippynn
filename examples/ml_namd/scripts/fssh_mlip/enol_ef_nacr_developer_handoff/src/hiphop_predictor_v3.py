@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 
 import numpy as np
+import torch
 
 DEFAULT_OFFSET = -1391.422970121047  # eV, enol AcAc
 ALL_PAIRS = ("12", "13", "14", "15", "23", "24", "25", "34", "35", "45")
@@ -59,15 +60,36 @@ def build_gdv_from_forces(pairs, forces):
     return {p: (F[int(p[0])] - F[int(p[1])]).astype(np.float32, copy=False) for p in pairs}
 
 
+def as_numpy(result):
+    """Copy tensor outputs to the host only at the public NumPy boundary."""
+    if isinstance(result, dict):
+        return {key: as_numpy(value) for key, value in result.items()}
+    return result.detach().cpu().numpy() if torch.is_tensor(result) else result
+
+
+def pair_differences(pairs, values, *, forces=False):
+    """Compute E_j - E_i or F_i - F_j on device using the training precision."""
+    left = torch.stack([values[int(p[0])] for p in pairs]).double()
+    right = torch.stack([values[int(p[1])] for p in pairs]).double()
+    # genA rounds GDV to float32 *after* subtracting, even for float64 inference.
+    diff = (left - right).flatten(2).float() if forces else right - left
+    return dict(zip(pairs, diff.unbind(), strict=True))
+
+
 class HiphopPredictorV3:
     def __init__(self, model_dir, head_module_dir, *, states=range(MAX_STATE + 1),
                  pairs=ALL_PAIRS, energies=True, forces=True, nacr=True,
                  allow_forces_gdv=True, energy_offset=DEFAULT_OFFSET,
-                 device="auto", dtype="float64"):
+                 device="auto", dtype="float64", force_states=None):
         self.states = sorted({int(s) for s in states})
         self.pairs = list(pairs)
         self.energies, self.forces, self.nacr = bool(energies), bool(forces), bool(nacr)
         self.offset = float(energy_offset)
+        self.force_states = self.states if force_states is None else sorted(set(force_states))
+        if not set(self.force_states).issubset(self.states):
+            raise ValueError("force_states must be a subset of states")
+        if not self.forces:
+            self.force_states = []
         for s in self.states:
             if not 0 <= s <= MAX_STATE:
                 raise ValueError(f"state {s} out of range 0..{MAX_STATE}")
@@ -75,7 +97,7 @@ class HiphopPredictorV3:
             if p not in ALL_PAIRS:
                 raise ValueError(f"unknown pair {p!r}; valid: {ALL_PAIRS}")
 
-        # hippynn reads this at import; triton has no float64 path.
+        # Keep the reference FP64 backend unless the user selected another.
         if dtype == "float64":
             os.environ.setdefault("HIPPYNN_USE_CUSTOM_KERNELS", "False")
 
@@ -91,19 +113,19 @@ class HiphopPredictorV3:
             except Exception:
                 pass  # v1/v3 may be absent for pure-v2 checkpoints; that's fine
 
-        import torch
-        from hippynn.experiment.serialization import load_model_from_cwd
+        try:
+            from hippynn.experiment import load_model_from_active_directory
+        except ImportError:  # Original ML-NAMD environment
+            from hippynn.experiment import load_model_from_cwd as load_model_from_active_directory
         from hippynn.graphs import GraphModule
         from hippynn.tools import active_directory
-        self._torch = torch
-        self._GraphModule = GraphModule
         self._dtype = torch.float64 if dtype == "float64" else torch.float32
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
 
         with active_directory(str(model_dir)):
-            self._model = load_model_from_cwd(map_location="cpu")
+            self._model = load_model_from_active_directory(map_location="cpu")
         self._model.eval()
 
         self._in = self._model.input_nodes
@@ -128,10 +150,33 @@ class HiphopPredictorV3:
         for s in self.states:
             if self.energies:
                 outs.append(self._node(self._out, f"sE{s}")); self._full_keys.append(f"sE{s}")
-        for s in self.states:
-            if self.forces:
-                outs.append(self._node(self._out, f"F{s}")); self._full_keys.append(f"F{s}")
-        full_inputs = [self._node(self._in, "Z"), self._node(self._in, "R")]
+        positions = self._node(self._in, "R")
+        full_inputs = [self._node(self._in, "Z"), positions]
+
+        # For a conventional Model A, differentiate only the requested states
+        # and avoid building higher derivatives during propagation. Keep the
+        # checkpoint's graph for other definitions of force (including sign).
+        from hippynn.graphs.nodes.physics import GradientNode
+        from hippynn.layers import excited
+
+        self._multistate_forces = getattr(excited, "multistate_forces", None)
+        force_nodes = [self._node(self._out, f"F{s}") for s in self.force_states]
+        self._derive_forces = (
+            self._multistate_forces is not None
+            and self.energies
+            and bool(force_nodes)
+            and not gdv_needed
+            and all(
+                isinstance(node, GradientNode) and getattr(node, "sign", None) == -1
+                and node.parents == (outs[self.states.index(s)], positions)
+                for s, node in zip(self.force_states, force_nodes, strict=True)
+            )
+        )
+        if self._derive_forces:
+            self._force_indices = [self.states.index(s) for s in self.force_states]
+        else:
+            outs.extend(force_nodes)
+            self._full_keys.extend(f"F{s}" for s in self.force_states)
         self._full_in_names = ["Z", "R"]
         if gdv_needed:
             for p in self.pairs:
@@ -156,10 +201,8 @@ class HiphopPredictorV3:
 
         # Forces-only graph for self-consistent GDV (F for the states GDV needs).
         self._graph_force = None
-        self._force_states = []
         if gdv_needed and allow_forces_gdv:
-            self._force_states = list(self._pair_states)  # 1..5
-            fouts = [self._node(self._out, f"F{s}") for s in self._force_states]
+            fouts = [self._node(self._out, f"F{s}") for s in self._pair_states]
             self._graph_force = GraphModule(
                 [self._node(self._in, "Z"), self._node(self._in, "R")], fouts
             ).to(self.device, self._dtype)
@@ -169,10 +212,8 @@ class HiphopPredictorV3:
         # buildable when the model HAS energy heads (joint); Model B (NACR-only)
         # has no sE -> gap_source="self" is unavailable there (use "file").
         self._graph_energy = None
-        self._energy_states = []
         if self._has_gap and self.energies:
-            self._energy_states = list(self._pair_states)
-            eouts = [self._node(self._out, f"sE{s}") for s in self._energy_states]
+            eouts = [self._node(self._out, f"sE{s}") for s in self._pair_states]
             self._graph_energy = GraphModule(
                 [self._node(self._in, "Z"), self._node(self._in, "R")], eouts
             ).to(self.device, self._dtype)
@@ -192,16 +233,11 @@ class HiphopPredictorV3:
             raise ValueError(f"expected 1 node db_name={db_name!r}, found 0")
         return n
 
-    def _tensors(self, Z, R, nframes):
-        t = self._torch
-        Zt = t.as_tensor(np.asarray(Z).reshape(nframes, N_ATOMS), dtype=t.int64, device=self.device)
-        # fresh tensor: GraphModule.forward calls requires_grad_() IN PLACE
-        Rt = t.as_tensor(np.asarray(R).reshape(nframes, N_ATOMS, 3),
-                         dtype=self._dtype, device=self.device).clone().requires_grad_(True)
-        return Zt, Rt
+    def predict(self, Z, R, **kwargs):
+        """Return NumPy results. See predict_tensor for prediction options."""
+        return as_numpy(self.predict_tensor(Z, R, **kwargs))
 
-    # ------------------------------------------------------------------- predict
-    def predict(self, Z, R, *, gdv_source="forces", gdv=None,
+    def predict_tensor(self, Z, R, *, gdv_source="forces", gdv=None,
                 gap_source="self", gap=None, check_species=True):
         """Predict for one or more geometries.
 
@@ -211,20 +247,20 @@ class HiphopPredictorV3:
                      v2 models.
 
         Returns dict: out["sE"][s], out["E_abs"][s], out["gap"][s], out["F"][s],
-        out["dENACR"][pair].  All numpy.
+        out["dENACR"][pair]. All arrays are detached tensors on the model device.
         """
-        t = self._torch
-        Z = np.asarray(Z)
-        R = np.asarray(R)
-        if Z.ndim == 1:
-            Z = Z[None, :]
-            R = R[None, :, :]
-        nframes = Z.shape[0]
+        Zt = torch.as_tensor(Z, dtype=torch.long, device=self.device)
+        if Zt.ndim not in (1, 2) or Zt.shape[-1] != N_ATOMS:
+            raise ValueError(f"expected one or more systems of {N_ATOMS} atoms")
+        Zt = Zt.reshape(-1, N_ATOMS)
+        nframes = Zt.shape[0]
+        # GraphModule.forward sets requires_grad in place. Keep the caller's
+        # coordinates detached from this inference graph, including during MD.
+        Rt = torch.as_tensor(R, dtype=self._dtype, device=self.device).detach().reshape(nframes, N_ATOMS, 3)
         if check_species:
-            for row in Z:
-                got = [int(z) for z in row if int(z) > 0]
-                if got != list(EXPECTED_SPECIES):
-                    raise ValueError(f"species order {got} != training order {list(EXPECTED_SPECIES)}")
+            expected = Zt.new_tensor(EXPECTED_SPECIES).expand_as(Zt)
+            if not torch.equal(Zt, expected):
+                raise ValueError(f"species order differs from training order {list(EXPECTED_SPECIES)}")
 
         # ---- GDV ----
         gdv_arrays = {}
@@ -232,16 +268,15 @@ class HiphopPredictorV3:
             if gdv_source == "file":
                 if gdv is None:
                     raise ValueError('gdv_source="file" needs gdv={pair:(N,45)}')
-                gdv_arrays = {p: np.asarray(gdv[p]).reshape(nframes, 3 * N_ATOMS) for p in self.pairs}
-            elif gdv_source == "forces":
+                gdv_arrays = {p: torch.as_tensor(gdv[p], device=self.device, dtype=self._dtype)
+                              .detach().reshape(nframes, 3 * N_ATOMS) for p in self.pairs}
+            elif gdv_source == "forces":  # every pair needs both forces
                 if self._graph_force is None:
                     raise ValueError("this predictor was built with allow_forces_gdv=False")
-                Zt, Rt = self._tensors(Z, R, nframes)
-                with t.enable_grad():
+                with torch.enable_grad():
                     fouts = self._graph_force(Zt, Rt)
-                fdict = {s: o.detach().to("cpu").numpy().reshape(nframes, N_ATOMS, 3)
-                         for s, o in zip(self._force_states, fouts)}
-                gdv_arrays = build_gdv_from_forces(self.pairs, fdict)
+                fdict = {s: o.detach() for s, o in zip(self._pair_states, fouts, strict=True)}
+                gdv_arrays = pair_differences(self.pairs, fdict, forces=True)
             else:
                 raise ValueError(f"gdv_source must be 'file' or 'forces', got {gdv_source!r}")
 
@@ -251,33 +286,35 @@ class HiphopPredictorV3:
             if gap_source == "file":
                 if gap is None:
                     raise ValueError('gap_source="file" needs gap={pair:(N,)}')
-                gap_arrays = {p: np.asarray(gap[p], np.float64).reshape(nframes) for p in self.pairs}
+                gap_arrays = {p: torch.as_tensor(gap[p], dtype=torch.float64, device=self.device)
+                              .detach().reshape(nframes) for p in self.pairs}
             elif gap_source == "self":
                 if self._graph_energy is None:
                     raise ValueError(
                         'gap_source="self" needs energy heads; this model has none '
                         '(e.g. decoupled Model B) -> supply gap_source="file"')
-                Zt, Rt = self._tensors(Z, R, nframes)
-                with t.enable_grad():
+                with torch.no_grad():
                     eouts = self._graph_energy(Zt, Rt)
-                seg = {s: o.detach().to("cpu").numpy().reshape(nframes).astype(np.float64)
-                       for s, o in zip(self._energy_states, eouts)}
-                gap_arrays = {p: seg[int(p[1])] - seg[int(p[0])] for p in self.pairs}
+                seg = {s: o.reshape(nframes) for s, o in zip(self._pair_states, eouts, strict=True)}
+                gap_arrays = pair_differences(self.pairs, seg)
             else:
                 raise ValueError(f"gap_source must be 'self' or 'file', got {gap_source!r}")
 
         # ---- full graph ----
-        Zt, Rt = self._tensors(Z, R, nframes)
         pool = {"Z": Zt, "R": Rt}
-        if self.nacr and self.pairs:
-            for p in self.pairs:
-                pool[f"GDV{p}"] = t.as_tensor(gdv_arrays[p], dtype=self._dtype, device=self.device)
-            if self._has_gap:
-                for p in self.pairs:
-                    pool[f"GAP{p}"] = t.as_tensor(gap_arrays[p], dtype=self._dtype, device=self.device)
-        with t.enable_grad():   # NEVER torch.no_grad(): F_n is a GradientNode
+        pool.update({f"GDV{p}": v.to(self._dtype) for p, v in gdv_arrays.items()})
+        pool.update({f"GAP{p}": v.to(self._dtype) for p, v in gap_arrays.items()})
+        # Model B is a direct vector head. Only force graphs need autograd.
+        with torch.set_grad_enabled(bool(self.force_states)):
+            if self._derive_forces:
+                Rt.requires_grad_()
             outs = self._graph_full(*(pool[n] for n in self._full_in_names))
-        raw = {k: o.detach().to("cpu").numpy() for k, o in zip(self._full_keys, outs)}
+            raw = {k: o.detach() for k, o in zip(self._full_keys, outs, strict=True)}
+            if self._derive_forces:
+                energies = torch.stack([value.reshape(nframes) for value in outs], dim=1)
+                forces = self._multistate_forces(energies, Rt, states=self._force_indices, create_graph=False)
+                for state, value in zip(self.force_states, forces.unbind(1), strict=True):
+                    raw[f"F{state}"] = value.detach()
 
         # ---- assemble ----
         out = {"sE": {}, "E_abs": {}, "gap": {}, "F": {}, "dENACR": {}}
@@ -285,13 +322,12 @@ class HiphopPredictorV3:
             for s in self.states:
                 se = raw[f"sE{s}"].reshape(nframes)
                 out["sE"][s] = se
-                out["E_abs"][s] = se.astype(np.float64) + self.offset
+                out["E_abs"][s] = se.double() + self.offset
             if 0 in self.states:
                 for s in self.states:
-                    out["gap"][s] = out["sE"][s].astype(np.float64) - out["sE"][0].astype(np.float64)
-        if self.forces:
-            for s in self.states:
-                out["F"][s] = raw[f"F{s}"].reshape(nframes, N_ATOMS, 3)
+                    out["gap"][s] = out["sE"][s].double() - out["sE"][0].double()
+        for s in self.force_states:
+            out["F"][s] = raw[f"F{s}"].reshape(nframes, N_ATOMS, 3)
         if self.nacr:
             for p in self.pairs:
                 out["dENACR"][p] = raw[f"dENACR{p}"].reshape(nframes, 3 * N_ATOMS)
@@ -308,6 +344,9 @@ class HiphopPredictorV3:
         i, j = int(pair[0]), int(pair[1])
         if i not in self.states or j not in self.states:
             raise ValueError(f"need states {i} and {j} in self.states={self.states}")
+        if torch.is_tensor(out["sE"][j]):
+            gap = out["sE"][j].double() - out["sE"][i].double()
+            return out["dENACR"][pair].double() / gap[:, None]
         gap = (out["sE"][j].astype(np.float64) - out["sE"][i].astype(np.float64))[:, None]
         with np.errstate(divide="ignore", invalid="ignore"):
             return out["dENACR"][pair].astype(np.float64) / gap

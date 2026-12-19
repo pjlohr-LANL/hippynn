@@ -7,7 +7,7 @@ Drive FSSH with the DECOUPLED "DeNAC" stack instead of a single joint model:
   Stage B (Model B, v3):    ``Z, R, GDV(=Fi-Fj), GAP(=sEj-sEi) -> dENACR``   (coupling)
   NAC vector ``d_ij = dENACR_ij / GAP_ij`` (A's gap), then ``NACT = d . v`` (the hop driver).
 
-``ModelBComposedPredictor.predict()`` returns the SAME dict keys the joint predictor does
+``ModelBComposedPredictor.predict_tensor()`` returns the SAME dict keys the joint predictor does
 (``sE``, ``E_abs``, ``F``, ``dENACR``), so :meth:`HiphopSurfaceHopping._compute_electronic_structure`
 is inherited UNCHANGED; only the predictor object is swapped. Because Model B is NACR-only (no E/F
 heads), the parent must NOT build a ``HiphopPredictorV3`` on it, so :class:`ComposedSurfaceHopping`
@@ -34,17 +34,16 @@ from modelb_composed_predictor import ModelBComposedPredictor
 
 
 class _ComposedAdapter:
-    """Adapt ``ModelBComposedPredictor`` to the ``HiphopPredictorV3.predict`` signature.
-
-    :meth:`HiphopSurfaceHopping._compute_electronic_structure` calls ``predict(..., gdv_source='forces')``.
-    Model A self-builds the GDV from its own forces internally, so ``gdv_source``/``gap_source`` are
-    irrelevant here and are accepted-and-ignored.
-    """
+    """Keep the original NumPy prediction API alongside tensor-based dynamics."""
 
     def __init__(self, modelA_dir, modelB_dir, head_dir, *, pairs, device, dtype="float64"):
         self._cp = ModelBComposedPredictor(
-            modelA_dir, modelB_dir, head_dir, pairs=tuple(pairs), device=device, dtype=dtype
+            modelA_dir, modelB_dir, head_dir, pairs=tuple(pairs), device=device, dtype=dtype,
+            ground_state_force=False,
         )
+
+    def predict_tensor(self, Z, R, *, check_species=True):
+        return self._cp.predict_tensor(Z, R, check_species=check_species)
 
     def predict(self, Z, R, gdv_source=None, gap_source=None, check_species=True, **_kw):
         """Return the composed A+B electronic-structure dict (``gdv_source``/``gap_source`` ignored)."""
