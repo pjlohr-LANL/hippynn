@@ -18,15 +18,27 @@ from time import perf_counter
 import torch
 
 from .. import custom_kernels, settings
-from .indexmul_operations import angsum, mixmsg
 from .utils import _DEVICE_CONTEXT_LOCK, _triton_autotuners
 
 
-def postmix(sense, features, weights, pair_first, pair_second, angular=None):
+def postmix(sense, features, weights, pair_first, pair_second, angular=None, species=None):
     """Computes the environment and then multiplies it by the interaction weights."""
     n_dist, nf_out, nf_in = weights.shape
     if angular is None:
         env = custom_kernels.envsum(sense, features, pair_first, pair_second)
+    elif species is not None:
+        # Each pair contributes to just one of the input features, the one for the species
+        # of the second atom. Sum over the neighbors of each species separately, without
+        # multiplying by the zeros: angsum computes E[i,f,d,k], with one row for each i and f.
+        n_atoms = features.shape[0]
+        rows = pair_first * nf_in + species[pair_second]
+        # Angular terms and sensitivities may have different dtypes under autocast.
+        if angular.dtype != sense.dtype:
+            dtype = torch.promote_types(angular.dtype, sense.dtype)
+            angular, sense = angular.to(dtype), sense.to(dtype)
+        with torch.autocast(features.device.type, enabled=False):
+            env = custom_kernels.angsum(angular, sense, rows, n_atoms * nf_in)
+        env = env.reshape(n_atoms, nf_in, angular.shape[1], n_dist).permute(0, 2, 3, 1)
     else:
         env = custom_kernels.tensor_envsum(angular, sense, features, pair_first, pair_second)
     # We would rather copy the weights than the environment, which is usually much larger.
@@ -38,7 +50,7 @@ def postmix(sense, features, weights, pair_first, pair_second, angular=None):
     return result
 
 
-def premix(sense, features, weights, pair_first, pair_second, angular=None):
+def premix(sense, features, weights, pair_first, pair_second, angular=None, species=None):
     """Multiplies the atom features by the interaction weights before summing over neighbors."""
     n_dist, nf_out, nf_in = weights.shape
     premixed = torch.mm(features, weights.reshape(n_dist * nf_out, nf_in).t())
@@ -52,8 +64,8 @@ def premix(sense, features, weights, pair_first, pair_second, angular=None):
         sense, angular, premixed = sense.to(dtype), angular.to(dtype), premixed.to(dtype)
     # Keep the sparse matrix multiply inside indexmul in the same dtype.
     with torch.autocast(features.device.type, enabled=False):
-        messages = mixmsg(sense, premixed, pair_second)
-        return angsum(angular, messages, pair_first, features.shape[0])
+        messages = custom_kernels.mixmsg(sense, premixed, pair_second)
+        return custom_kernels.angsum(angular, messages, pair_first, features.shape[0])
 
 
 _schedule_cache = {}
@@ -90,16 +102,17 @@ def _time_schedules(args, device):
     return min(timings, key=lambda schedule: median(timings[schedule]))
 
 
-def _pair_costs(weights, angular):
+def _pair_costs(weights, angular, species=None):
     """Estimate the number of multiply-adds for each pair in the premix and postmix sums over neighbors."""
     n_dist, nf_out, nf_in = weights.shape
     if angular is None:
         return nf_out * n_dist, n_dist * nf_in
     n_tensor = angular.shape[1]
-    return nf_out * n_dist + n_tensor * nf_out, n_tensor * n_dist * nf_in
+    # With the species we only need one of the input features.
+    return nf_out * n_dist + n_tensor * nf_out, n_tensor * n_dist * (nf_in if species is None else 1)
 
 
-def _select_schedule(sense, features, weights, pair_first, pair_second, angular):
+def _select_schedule(sense, features, weights, pair_first, pair_second, angular, species):
     """Choose the order of summation, timing both orders if necessary."""
     schedule = settings.INTERACTION_SCHEDULE
     if schedule == "postmix":
@@ -113,7 +126,7 @@ def _select_schedule(sense, features, weights, pair_first, pair_second, angular)
         # We can't time the two orders while tracing, and comparing costs that depend on the numbers
         # of atoms and pairs could compile the layer again for another batch. The sum over neighbors
         # takes most of the time, and its cost for each pair depends only on the shape of the layer.
-        premix_cost, postmix_cost = _pair_costs(weights, angular)
+        premix_cost, postmix_cost = _pair_costs(weights, angular, species)
         return premix if premix_cost < postmix_cost else postmix
 
     n_atoms, n_pairs = features.shape[0], sense.shape[0]
@@ -131,7 +144,7 @@ def _select_schedule(sense, features, weights, pair_first, pair_second, angular)
     #   mixmsg: M[p,a] = sum_k S[p,k] Q[j,k,a]
     #   angsum: Y[i,d,a] += T[p,d] M[p,a]
     # For scalar HIP-NN, featsum computes M and sums it directly onto atom i.
-    premix_pair_cost, postmix_pair_cost = _pair_costs(weights, angular)
+    premix_pair_cost, postmix_pair_cost = _pair_costs(weights, angular, species)
     premix_mm_cost = n_atoms * n_dist * nf_out * nf_in
     premix_cost = premix_mm_cost + n_pairs * premix_pair_cost
 
@@ -153,11 +166,11 @@ def _select_schedule(sense, features, weights, pair_first, pair_second, angular)
     if premix_cost > 10 * postmix_cost:
         return postmix
 
-    args = sense, features, weights, pair_first, pair_second, angular
+    args = sense, features, weights, pair_first, pair_second, angular, species
     return _time_schedules(args, features.device)
 
 
-def _schedule_key(sense, features, weights, angular):
+def _schedule_key(sense, features, weights, angular, species):
     n_atoms, n_pairs = features.shape[0], sense.shape[0]
     if not n_pairs:
         return None
@@ -170,12 +183,13 @@ def _schedule_key(sense, features, weights, angular):
         features.dtype,
         weights.shape,
         None if angular is None else angular.shape[1],
+        species is not None,
         (n_atoms - 1).bit_length(),
         (degree - 1).bit_length(),
     )
 
 
-def interaction_sum(sense, features, weights, pair_first, pair_second, angular=None):
+def interaction_sum(sense, features, weights, pair_first, pair_second, angular=None, species=None):
     """
     Computes the contribution of the neighbors to the interaction layer, i.e.
     the interaction sum without the self-interaction or bias.
@@ -193,16 +207,19 @@ def interaction_sum(sense, features, weights, pair_first, pair_second, angular=N
     :param pair_first: (n_pairs,) index tensor indicating first atom of pair
     :param pair_second: (n_pairs,) index tensor indicating second atom of pair
     :param angular: (n_pairs, n_tensor) floating point tensor, or None for scalar HIP-NN
+    :param species: (n_atoms,) index tensor if the features are a one-hot encoding, i.e. ``features[j, species[j]]``
+        is one and the others are zero. This is optional and only makes the calculation faster. It has no
+        effect for scalar HIP-NN. There is no derivative with respect to the features in this case.
     :return: features (n_atoms, nf_out) if angular is None, otherwise (n_atoms, n_tensor, nf_out)
     """
-    args = sense, features, weights, pair_first, pair_second, angular
+    args = sense, features, weights, pair_first, pair_second, angular, species
     # Computing the cache key makes torch.compile specialize on the numbers of
     # atoms and pairs, although the order it uses is independent of the batch size.
     if torch.compiler.is_compiling():
         schedule = _select_schedule(*args)
         return schedule(*args)
 
-    key = _schedule_key(sense, features, weights, angular)
+    key = _schedule_key(sense, features, weights, angular, species)
     schedule = _schedule_cache.get(key)
     if schedule is None:
         schedule = _select_schedule(*args)

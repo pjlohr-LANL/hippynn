@@ -120,7 +120,7 @@ operations for which it doesn't provide one. For example, with ``USE_CUSTOM_KERN
 we try ``"triton_codegen"`` for the polynomials, followed by ``"triton"`` and then ``"pytorch"``.
 
 You can also select particular implementations using ``USE_ENV_KERNELS``, ``USE_TENSOR_ENV_KERNELS``,
-``USE_INDEXMUL_KERNELS`` and ``USE_POLYNOMIAL_KERNELS``. These default to ``"auto"``, meaning
+``USE_PREMIX_KERNELS``, ``USE_INDEXMUL_KERNELS`` and ``USE_POLYNOMIAL_KERNELS``. These default to ``"auto"``, meaning
 to follow the rule above. If you set ``USE_POLYNOMIAL_KERNELS = "triton"``,
 we use that particular implementation even if ``"triton_codegen"`` is available. If you ask for
 an implementation that is unavailable, we raise an error.
@@ -141,6 +141,10 @@ respectively, independently of ``USE_INDEXMUL_KERNELS``.
 Set ``USE_TENSOR_ENV_KERNELS`` to ``"envsum"`` (or equivalently ``"pytorch"``) to use
 the ordinary ``envsum`` selected by ``USE_ENV_KERNELS``.
 
+For the premix calculation in these networks we use the dedicated triton kernels for ``mixmsg`` and ``angsum``
+(``"triton"``) if available. Set ``USE_PREMIX_KERNELS`` to ``"pytorch"`` to use the indexmul selected by
+``USE_INDEXMUL_KERNELS`` instead.
+
 Setting ``USE_CUSTOM_KERNELS`` to ``True`` is like using ``"auto"``, except that we raise
 an error if there are no recommended implementations available from triton, numba or cupy.
 For an individual family, ``True`` means to try all the recommendations for that family,
@@ -156,7 +160,7 @@ to ``True``, not ``"auto"``. See :doc:`settings` for a list of the available opt
 Autotuning the triton kernels
 -----------------------------
 
-The first time we use ``envsum``, ``tensor_envsum``, ``indexmul`` or their derivatives
+The first time we use ``envsum``, ``tensor_envsum``, ``mixmsg``, ``angsum``, ``indexmul`` or their derivatives
 for a given layer size, triton tries a few configurations and uses the fastest one.
 This is the default (``TRITON_AUTOTUNE = "fast"``). We group the numbers of atoms
 or pairs by factors of 16 so we can tune separately for small and large batches.
@@ -338,6 +342,13 @@ In eager mode both options use ``"postmix"`` if there are no pairs. Neither take
 pass into account. With ``"heuristic"`` we only run one of the two calculations, but there
 may still be some start-up time associated with compilation and autotuning of the kernels.
 
+The input features of the first interaction layer are usually a one-hot encoding of the species. In this case each
+pair contributes to just one of the input features, so for ``"postmix"`` we use the species of :math:`p_j` as another
+index of the atom sum rather than multiplying by the zeros. HIP-NN-TS and HIP-HOP-NN do this when the input comes
+from :class:`~hippynn.layers.indexers.OneHotSpecies` through :class:`~hippynn.layers.indexers.PaddingIndexer`
+using the same encoder's mask. This removes the all-zero padding rows. Direct network calls and custom
+encodings use every feature, including when a boolean row has zero or several active entries.
+
 Inside ``torch.compile`` we can't time the two orders, and an order that depended on the numbers of atoms
 and pairs might have to be compiled again for another batch. So in a compiled network, both options compare
 only the multiplications and additions for each pair. These depend on the numbers of features, sensitivities
@@ -345,7 +356,8 @@ and tensor components, but not on the batch. To use the order that is faster for
 the network with ``"postmix"`` and ``"premix"`` and set ``INTERACTION_SCHEDULE`` yourself.
 
 HIP-NN-TS layers saved before ``cusp_reg`` was a parameter use a value of 1e-30. The forces of these
-models can be sensitive to roundoff for symmetric structures, so both options keep ``"postmix"`` for them.
+models can be sensitive to roundoff for symmetric structures. Both options keep the original dense
+``"postmix"`` calculation for them, even when the input is one-hot. Explicit ``"premix"`` still applies.
 
 
 The indexmul Kernel
@@ -368,7 +380,7 @@ written in terms of the same operation. For the derivatives of ``angsum`` we gat
 the gradient of the tensor features at :math:`p_i` and take an inner product with a quantity
 specified for each pair, either :math:`m` or :math:`T`. We call this operation ``angdot``.
 
-We use indexmul for ``mixmsg`` and ``angsum`` in HIP-HOP-NN. You can also use it for
+We can use indexmul for ``mixmsg`` and ``angsum`` in HIP-NN-TS and HIP-HOP-NN. You can also use it for
 ``envsum``, ``sensesum`` and ``featsum`` by setting ``USE_ENV_KERNELS`` to ``"indexmul"``.
 With automatic selection we try triton, mps, numba, sparse and finally dense pytorch.
 For CPU tensors the triton and mps implementations try numba, sparse and dense pytorch, in
@@ -390,6 +402,26 @@ the derivatives of ``mixmsg`` and ``angsum``, run for example::
     python -m hippynn.custom_kernels.indexed_bilinear.test_speed_indexmul --all-cpu --accelerator cpu --medium 10
 
 The options are the same as for ``hippynn.custom_kernels.env.test_speed_env``.
+
+
+Kernels for the Premix Calculation
+----------------------------------
+
+In ``mixmsg`` and its derivatives, we need the same premixed features :math:`q_{j}` for every neighbor of
+atom :math:`j`. With indexmul we look them up again for each pair. On CUDA and ROCm GPUs, the dedicated triton
+kernels for :func:`~hippynn.custom_kernels.mixmsg` and :func:`~hippynn.custom_kernels.angsum` instead load
+them once for each atom and multiply them by the sensitivities of many pairs at a time. In the backwards
+pass we also compute both derivatives in a single call. As with the other kernels, the derivatives
+have the same form as the original sums, so we use the same kernels when training to forces.
+
+The dedicated kernels support single precision and tables of up to 4,096 values per atom. We round each
+dimension up to a power of two. On NVIDIA GPUs we also allow for a minimum reduction width of 16 in
+the forward and backward passes. Larger tables and other floating point types use indexmul, as if you
+had set ``USE_PREMIX_KERNELS`` to ``"pytorch"``.
+
+Both implementations require one int32 or int64 index per pair on the same device as the floating point
+operands. The operands must have the same dtype. Callers must supply in-range atom indices. Checking the
+values of the indices during each call would require synchronizing with the GPU.
 
 
 Polynomial Invariants

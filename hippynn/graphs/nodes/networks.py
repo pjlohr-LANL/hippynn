@@ -127,6 +127,28 @@ class HipnnVec(AutoModule, DefaultNetworkExpansion, Network, SingleNode, _Featur
     index_state = IdxType.Unlabeled
     auto_module_class = network_modules.hipnn.HipnnVec
 
+    def _forward_kwargs(self, get_module):
+        """Only the standard encoder and its own padding mask guarantee one active feature per atom."""
+
+        def source(output, index):
+            if isinstance(output, IndexNode):
+                module = get_module(output)
+                if type(module) is IndexNode.auto_module_class and module.index == index:
+                    return output.parents[0]
+            return None
+
+        supported = (HipnnVec.auto_module_class, HipnnQuad.auto_module_class, HipHopnn.auto_module_class)
+        if type(get_module(self)) not in supported:
+            return {}
+        padder = source(self.parents[0], 0)
+        if not isinstance(padder, PaddingIndexer) or type(get_module(padder)) is not PaddingIndexer.auto_module_class:
+            return {}
+        features, mask = padder.parents
+        encoder = source(features, 0)
+        if not isinstance(encoder, OneHotEncoder) or type(get_module(encoder)) is not OneHotEncoder.auto_module_class:
+            return {}
+        return {"_one_hot_input": True} if source(mask, 1) is encoder else {}
+
     @parent_expander.match(Node, PairIndexer)
     def expansion2(self, features, pairfinder, **kwargs):
         return features, pairfinder.pair_first, pairfinder.pair_second, pairfinder.pair_dist, pairfinder.pair_coord
