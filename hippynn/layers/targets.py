@@ -5,6 +5,7 @@ import torch
 
 from . import indexers
 from . import hiplayers
+from .. import custom_kernels
 
 
 class HEnergy(torch.nn.Module):
@@ -147,6 +148,21 @@ class LocalChargeEnergy(torch.nn.Module):
         return molecule_charge_energy, atom_charge_energy
 
 
+def _premix_bonds(features, weights, sense, pair_first, pair_second):
+    """Project each atom once, then take indexed inner products with its neighbors."""
+    # For each edge i -> j compute sum_{s,f,g} X[i,f] W[s,t,f,g] X[j,g] S[ij,s].
+    # Project j first so that the existing weight layout needs no transpose or copy.
+    n_dist, n_target, nf, _ = weights.shape
+    projected = torch.nn.functional.linear(features, weights.flatten(0, 2))
+    projected = projected.reshape(features.shape[0], n_dist * n_target, nf)
+    # Under autocast the matrix product can have a lower precision than its inputs.
+    dtype = torch.promote_types(features.dtype, projected.dtype)
+    with torch.autocast(features.device.type, enabled=False):
+        products = custom_kernels.sensesum(projected.to(dtype), features.to(dtype), pair_second, pair_first)
+    products = products.reshape(sense.shape[0], n_dist, n_target)
+    return (products * sense.unsqueeze(-1)).sum(dim=1)
+
+
 class HBondSymmetric(torch.nn.Module):
     def __init__(
         self,
@@ -190,7 +206,14 @@ class HBondSymmetric(torch.nn.Module):
         for p in self.weights:
             torch.nn.init.xavier_normal_(p.data)
 
-    def forward(self, all_features, pair_first, pair_second, pair_dist):
+    def forward(self, all_features, pair_first, pair_second, pair_dist, *, contraction="einsum", compute_hier=True):
+        """Compute bond predictions and optionally the hierarchy penalty.
+
+        The default contraction preserves the original einsum. With "premix",
+        neighbors reuse the same atom projection via the active sensesum backend.
+        Set compute_hier=False when only predictions are needed. The second
+        return value is then None.
+        """
 
         weights = self.weights
         if self.symmetric:
@@ -200,32 +223,18 @@ class HBondSymmetric(torch.nn.Module):
 
         sense_vals = self.sensitivity(pair_dist)
 
-        n_d, n_t, n_f, _ = self.weights[0].shape
-        
-        # NOTE: Old code left here for posterity. At the current moment (Aug 23), this code is far slower.
-        # These are the contributions for each bond at a given sensitivity distance
-        # bilinear takes shape (pair,feature1),(pair,feature2),(ndist*n_target,feature1,feature2)
-        # and sums to pair,(ndist*n_target), which is reshaped.
-        #partial_bond_dists = [
-        #    torch.nn.functional.bilinear(
-        #        f[pair_first],
-        #        f[pair_second],
-        #        w.reshape(self.n_dist * self.n_target, f.shape[-1], f.shape[-1]),
-        #        bias=None,
-        #    ).reshape(-1, self.n_dist, self.n_target)
-        #    for f, w in zip(all_features, weights)
-        #]
-        # These are the contributions for each bond
-        # multiply pair,ndist by pair,ndist,n_targets
-        #partial_bonds = [(pbd * sense_vals.unsqueeze(2)).sum(dim=1) for pbd in partial_bond_dists]
-        
-        # NOTE: This code is faster now that pytorch as opt_einsum features built in.
-        # Einsum implementation of combined partial_bond_dists and partial_bond operations..
-        partial_bonds = [
-            torch.einsum("bf,bg,bs,stfg->bt",f[pair_first],f[pair_second],sense_vals,w)
-            for f,w in zip(all_features,weights, strict=True)
-        ]
-        
+        if contraction == "premix":
+            partial_bonds = [
+                _premix_bonds(f, w, sense_vals, pair_first, pair_second)
+                for f, w in zip(all_features, weights, strict=True)
+            ]
+        elif contraction == "einsum":
+            partial_bonds = [
+                torch.einsum("bf,bg,bs,stfg->bt", f[pair_first], f[pair_second], sense_vals, w)
+                for f, w in zip(all_features, weights, strict=True)
+            ]
+        else:
+            raise ValueError(f"Unknown bond contraction {contraction!r}. Expected 'einsum' or 'premix'.")
 
         if self.positive:
             partial_bonds = [pb + b for pb, b in zip(partial_bonds, self.biases, strict=True)]
@@ -234,6 +243,8 @@ class HBondSymmetric(torch.nn.Module):
         if self.positive:
             total_bonds = torch.nn.functional.softplus(total_bonds)
 
+        if not compute_hier:
+            return total_bonds, None
         if self.n_terms > 1:
             partial_bsq = [b ** 2 for b in partial_bonds]
             partial_hier = [x / (x + y) for x, y in zip(partial_bsq[1:], partial_bsq[:-1], strict=True)]
