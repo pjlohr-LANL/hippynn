@@ -1,0 +1,123 @@
+"""Time AcAc-shaped HIP-HOP inference with synthetic coordinates and random weights.
+
+Run from the repository root with PYTHONPATH=. and opt_einsum installed.
+This checks numerical agreement within a backend. It does not simulate hops.
+"""
+
+import argparse
+import statistics
+import time
+
+import torch
+
+from hippynn import custom_kernels
+from hippynn.layers.excited import multistate_forces
+from hippynn.layers.targets import HEnergy
+from hippynn.networks.hiphop import HipHopnnModule
+from examples.ml_namd.scripts.training.direct_nacr_head_v3 import DirectScaledNACRV3Layer
+
+
+def measure(fn, device, repeats):
+    def sync():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    for _ in range(3):
+        fn()
+    sync()
+    times = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        fn()
+        sync()
+        times.append(1000 * (time.perf_counter() - start))
+    return statistics.median(times)
+
+
+def benchmark(batch, device, dtype, repeats):
+    torch.manual_seed(214)
+    radial = dict(dist_soft_min=0.7, dist_soft_max=5.67638290906325, dist_hard_max=11.833504244685173)
+
+    def network():
+        return HipHopnnModule(
+            n_features=145, n_sensitivities=20, n_input_features=3, n_interaction_layers=2,
+            n_atom_layers=3, l_max=3, n_max=4, **radial,
+        ).to(device, dtype).eval()
+
+    model_a, model_b = network(), network()
+    heads = [HEnergy(model_a.feature_sizes).to(device, dtype) for _ in range(4)]
+    pairs = [(1, 2), (1, 3), (2, 3)]
+    couplings = [DirectScaledNACRV3Layer(model_b.feature_sizes, 20, **radial).to(device, dtype) for _ in pairs]
+
+    # All 210 directed edges per 15-atom system. Keep geometry fixed between runs.
+    grid = torch.cartesian_prod(torch.arange(5), torch.arange(3), torch.arange(1))
+    xyz = 1.25 * grid + 0.03 * torch.randn(batch, 15, 3)
+    xyz = xyz.to(device, dtype)
+    atom = torch.arange(15, device=device).repeat(batch)
+    system = torch.arange(batch, device=device).repeat_interleave(15)
+    elements = torch.tensor([2] * 2 + [1] * 5 + [0] * 8)
+    features = torch.eye(3)[elements].repeat(batch, 1).to(device, dtype)
+    edge = (~torch.eye(15, dtype=torch.bool)).nonzero().T
+    i, j = (edge[:, None] + torch.arange(batch)[None, :, None] * 15).reshape(2, -1).to(device)
+
+    def inputs(r):
+        flat = r.flatten(0, 1)
+        delta = flat[j] - flat[i]
+        return features, i, j, delta.norm(dim=1), delta
+
+    def run_a(reference=False):
+        r = xyz.detach().requires_grad_(True)
+        layers = model_a(*inputs(r))
+        values = [head(layers, system, batch)[0] for head in heads]
+        energies = torch.cat(values, dim=1)
+        if reference:
+            all_forces = [-torch.autograd.grad(e.sum(), r, create_graph=True)[0] for e in values]
+            forces = torch.stack(all_forces[1:], dim=1)
+        else:
+            forces = multistate_forces(energies, r, states=[1, 2, 3], create_graph=False)
+        return energies.detach(), forces.detach()
+
+    old = run_a(reference=True)
+    energy, force = run_a()
+    tolerance = dict(rtol=2e-4, atol=2e-5) if dtype == torch.float32 else dict(rtol=1e-8, atol=1e-10)
+    torch.testing.assert_close((energy, force), old, **tolerance)
+    gdvs = [(force[:, a - 1].double() - force[:, b - 1].double()).float().to(dtype).flatten(1) for a, b in pairs]
+    gaps = [energy[:, b] - energy[:, a] for a, b in pairs]
+
+    @torch.no_grad()
+    def run_b(contraction):
+        args = inputs(xyz)
+        layers = model_b(*args)
+        return [
+            head(layers, *args[1:], xyz, system, atom, gdv, gap, contraction=contraction)
+            for head, gdv, gap in zip(couplings, gdvs, gaps, strict=True)
+        ]
+
+    torch.testing.assert_close(run_b("premix"), run_b("einsum"), **tolerance)
+    for name, baseline, candidate in (
+        ("A: four training gradients / three inference gradients", lambda: run_a(True), run_a),
+        ("B: einsum / premix", lambda: run_b("einsum"), lambda: run_b("premix")),
+    ):
+        before = measure(baseline, device, repeats)
+        after = measure(candidate, device, repeats)
+        print(f"batch={batch} {name} {before:.3f} / {after:.3f} ms  {before / after:.3f}x", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--dtype", choices=["float32", "float64"], default="float64")
+    parser.add_argument("--batch", type=int, nargs="+", default=[1])
+    parser.add_argument("--repeats", type=int, default=10)
+    args = parser.parse_args()
+    if min(args.batch) < 1 or args.repeats < 1:
+        parser.error("Batch sizes and repeats must be positive")
+    import torch.backends.opt_einsum as opt_einsum
+
+    if not opt_einsum.enabled:
+        parser.error("Install and enable opt_einsum for a representative einsum baseline")
+    device = torch.device(args.device)
+    print(torch.__version__, custom_kernels.CUSTOM_KERNELS_ACTIVE, args.dtype,
+          torch.cuda.get_device_name() if device.type == "cuda" else "CPU", flush=True)
+    for batch in args.batch:
+        benchmark(batch, device, getattr(torch, args.dtype), args.repeats)

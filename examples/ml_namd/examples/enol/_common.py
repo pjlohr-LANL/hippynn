@@ -52,9 +52,9 @@ def modelB_dir(seed, head):
 
 
 def base_env():
-    """Environment for the tools: config_gen reads the data/run roots; float64 needs kernels off."""
+    """Default to the reference backend unless a kernel backend was requested."""
     e = dict(os.environ)
-    e["HIPPYNN_USE_CUSTOM_KERNELS"] = "False"
+    e.setdefault("HIPPYNN_USE_CUSTOM_KERNELS", "False")
     e["ML_NAMD_DATA_ROOT"] = str(DATA_ROOT)
     e["ML_NAMD_RUN_ROOT"] = str(RUN_ROOT)
     return e
