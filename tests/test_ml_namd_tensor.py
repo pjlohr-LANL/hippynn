@@ -111,6 +111,63 @@ def test_checkpoint_force_convention(predictors, tmp_path, kind, sign):
         torch.testing.assert_close(out["dENACR"]["12"], expected)
 
 
+@pytest.mark.filterwarnings("ignore:.*HIP-HOP-NN is still in a beta state.*")
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_hiphop_checkpoints(monkeypatch, predictors, tmp_path, device):
+    """Load the example's actual graph nodes and rotate an entire A+B prediction."""
+    pytest.importorskip("matplotlib")
+    monkeypatch.syspath_prepend(str(DRIVER.parent / "training"))
+    import unified_training as training
+
+    predictor, composed = predictors
+    torch.manual_seed(214)
+    pairs = [(1, 2), (1, 3), (2, 3)]
+    for kind in ("A", "B"):
+        cfg = training.TrainingConfig(
+            n_features=8, n_sensitivities=5, n_interaction_layers=1, n_atom_layers=1,
+            train_energies=kind == "A", train_forces=kind == "A", train_scaled_nacrs=kind == "B",
+            scaled_nacr_head="direct_vector_v3", targeted_scaled_nacr_pairs=pairs if kind == "B" else None,
+        )
+        z, r = inputs.SpeciesNode(db_name="Z"), inputs.PositionsNode(db_name="R")
+        network = training.build_network(z, r, cfg.network_params)
+        _, states, selected = training.determine_states(cfg)
+        nodes = training.build_graph_nodes(cfg, network, z, r, states, selected)
+        outputs = nodes["energy_outputs"] + nodes["force_outputs"] + nodes["nacr_nodes"]
+        graph = GraphModule([z, r] + [p for node in nodes["nacr_nodes"] for p in node.parents[-2:]], outputs)
+        save_checkpoint(tmp_path / kind, graph.double())
+
+    model = composed(tmp_path / "A", tmp_path / "B", SRC, pairs=("12", "13", "23"),
+                     device=device, dtype="float64", ground_state_force=False)
+    assert model.predA._derive_forces
+    species = torch.tensor(predictor.EXPECTED_SPECIES, device=device).repeat(2, 1)
+    grid = torch.cartesian_prod(torch.arange(5), torch.arange(3), torch.arange(1))
+    coords = (grid + 0.025 * torch.randn(2, 15, 3)).to(device, torch.float64)
+    # Cyclic axis permutation is a proper rotation and introduces no input rounding.
+    out = model.predict_tensor(species, coords)
+    rotated = model.predict_tensor(species, coords.roll(1, dims=-1))
+    # TensorExtractor's projection matrices are constructed in FP32. Compare
+    # each molecular vector as a whole so the error is independent of the axes.
+    torch.testing.assert_close(rotated["sE"], out["sE"], rtol=1e-5, atol=1e-5)
+    assert set(out["F"]) == {1, 2, 3}
+    assert set(out["dENACR"]) == {"12", "13", "23"}
+    for key in ("F", "dENACR"):
+        for state, value in out[key].items():
+            expected = value.reshape_as(coords).roll(1, dims=-1)
+            delta = rotated[key][state].reshape_as(coords) - expected
+            relative_error = delta.flatten(1).norm(dim=1) / expected.flatten(1).norm(dim=1)
+            assert (relative_error < 1e-5).all(), (key, state, relative_error)
+
+    # Directly compare each selected force against the serialized GradientNode
+    # at the same coordinates, including the original graph's S0 energy.
+    original = model.predA._model.to(device, torch.float64)
+    results = original(species, coords.detach().clone().requires_grad_(True))
+    ref = {node.db_name: value for node, value in zip(original.nodes_to_compute, results, strict=True)}
+    for state, energy in out["sE"].items():
+        torch.testing.assert_close(energy, ref[f"sE{state}"].reshape(-1))
+    for state, force in out["F"].items():
+        torch.testing.assert_close(force, ref[f"F{state}"])
+
+
 def test_fssh_signed_gap(monkeypatch, predictors, tmp_path):
     """The PySEQM hook must divide by the raw signed gap, including near a crossing."""
     import importlib.util

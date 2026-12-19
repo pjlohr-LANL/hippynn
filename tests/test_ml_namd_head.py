@@ -60,10 +60,8 @@ def test_legacy_predictor_imports(monkeypatch):
     pytest.importorskip("matplotlib")
     handoff = SCRIPTS / "fssh_mlip" / "enol_ef_nacr_developer_handoff" / "src"
     monkeypatch.syspath_prepend(str(handoff))
-    for name in ("unified_training", "direct_nacr_head", "direct_nacr_head_v2", "direct_nacr_head_v3",
-                 "joint_state_nacr_loss"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-
+    # Reuse any already loaded head classes. Reloading them would register a
+    # second class for the same checkpoint identifier in the graph serializer.
     import unified_training
 
     monkeypatch.setattr(sys.modules["__main__"], "DataDumper", unified_training.DataDumper, raising=False)
