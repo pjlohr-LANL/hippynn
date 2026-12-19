@@ -12,7 +12,7 @@ Construction (v3 = v2 + gap gate):
   in the residual mode, from geometry (pair coordinates), using symmetric edge coefficients.
 - v3 multiplies that vector by a learned scalar gate ``gate = 1 + MLP(gap)``, where ``gap`` is
   the invariant state-pair energy gap ``sE_j - sE_i``. The MLP's final layer is zero-initialized,
-  so at initialization ``gate == 1`` and v3 is bit-identical to v2; training then learns a
+  so at initialization ``gate == 1`` and v3 agrees with v2 up to rounding; training then learns a
   gap-dependent multiplicative correction to the coupling magnitude.
 
 Equivariance: the gap is a per-system invariant scalar, so multiplying the already-equivariant
@@ -26,8 +26,7 @@ Behavior stability note
 The class names :class:`DirectScaledNACRV3Layer` and :class:`DirectScaledNACRV3Node`, the module
 filename, the node ``input_names`` tuple, and the layer ``__init__`` keyword names are all
 serialized into ``experiment_structure.pt`` at training time and resolved when a trained Model B
-is loaded for FSSH. Do NOT rename them or change ``forward`` numerics. This file is documentation
-+ typing only; the tensor operations are unchanged.
+is loaded for FSSH. The edge terms share a reduction but retain independent learned weights.
 """
 
 from __future__ import annotations
@@ -39,6 +38,7 @@ __place__ = "LANL/Sergei Lab"
 __date__ = "Sep-01-2026"
 __project__ = "ml_namd"
 
+from inspect import signature
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -58,6 +58,10 @@ from hippynn.graphs.nodes.tags import (  # type: ignore[import]
     PairIndexer,
 )
 from hippynn.layers import targets as target_modules  # type: ignore[import]
+
+
+# The original checkpoints also run on older HIPPYNN versions with a four-argument forward.
+_HAS_BOND_OPTIONS = "contraction" in signature(target_modules.HBondSymmetric.forward).parameters
 
 
 # Supported assembly modes. Each names how the equivariant per-atom coupling vector is built:
@@ -276,44 +280,51 @@ class DirectScaledNACRV3Layer(torch.nn.Module):
         atom_index: torch.Tensor,
         gdv_flat: torch.Tensor,
         gap_flat: torch.Tensor,
+        *,
+        contraction: str = "premix",
     ) -> torch.Tensor:
         """Assemble the gap-conditioned scaled-NACR vector.
 
         Shapes: ``coordinates`` ``(n_systems, n_atoms, 3)``; ``pair_*`` are per-edge tensors;
         ``system_index``/``atom_index`` ``(n_real_atoms,)``; ``gdv_flat`` ``(n_systems, 3*n_atoms)``;
         ``gap_flat`` ``(n_systems,)`` or ``(n_systems, 1)``. Returns the flattened coupling from
-        :meth:`_scatter_real_atoms`.
+        :meth:`_scatter_real_atoms`. For comparison, ``contraction="einsum"`` selects
+        the original per-edge bond calculation.
         """
         features = all_features
         if self.first_is_interacting:
             features = features[1:]
 
-        gdv_atoms = self._real_atom_gdv(gdv_flat, coordinates, system_index, atom_index)
+        if self.uses_local_gate or self.uses_gdv_mixing:
+            gdv_atoms = self._real_atom_gdv(gdv_flat, coordinates, system_index, atom_index)
         n_real_atoms = system_index.shape[0]
         atom_vec = coordinates.new_zeros((n_real_atoms, self.n_target, 3))
 
-        # (a) per-atom local gate on each atom's own GDV
+        # Per-atom local gate on each atom's own GDV
         if self.uses_local_gate:
             gate_features = features[self.atom_feature_index]
             gate = self.atom_gate_net(gate_features)
             atom_vec = atom_vec + gate.unsqueeze(-1) * gdv_atoms.unsqueeze(1)
 
-        # (b) equivariant edge mixing of GDV differences (antisymmetric add over each pair)
+        # Both contributions have the same directed edges and antisymmetric scatter.
+        # Add them before reducing to atoms, preserving the two independent radial bases.
+        edge_vec = None
+        bond_options = {"contraction": contraction, "compute_hier": False} if _HAS_BOND_OPTIONS else {}
         if self.uses_gdv_mixing:
-            coeff, _ = self.gdv_coeff_layer(features, pair_first, pair_second, pair_dist)
+            coeff, _ = self.gdv_coeff_layer(features, pair_first, pair_second, pair_dist, **bond_options)
             gdv_delta = gdv_atoms[pair_second] - gdv_atoms[pair_first]
             edge_vec = self.edge_scale * coeff.unsqueeze(-1) * gdv_delta.unsqueeze(1)
-            atom_vec.index_add_(0, pair_first, edge_vec)
-            atom_vec.index_add_(0, pair_second, -edge_vec)
 
-        # (c) geometry residual: same edge construction using pair coordinates
         if self.uses_geom_residual:
-            coeff, _ = self.geom_coeff_layer(features, pair_first, pair_second, pair_dist)
-            edge_vec = self.edge_scale * coeff.unsqueeze(-1) * pair_coord.unsqueeze(1)
+            coeff, _ = self.geom_coeff_layer(features, pair_first, pair_second, pair_dist, **bond_options)
+            residual = self.edge_scale * coeff.unsqueeze(-1) * pair_coord.unsqueeze(1)
+            edge_vec = residual if edge_vec is None else edge_vec + residual
+
+        if edge_vec is not None:
             atom_vec.index_add_(0, pair_first, edge_vec)
             atom_vec.index_add_(0, pair_second, -edge_vec)
 
-        # (d) energy-gap conditioning: invariant scalar -> multiplicative per-target gate
+        # Energy-gap conditioning: invariant scalar -> multiplicative per-target gate
         gap = gap_flat.reshape(coordinates.shape[0], 1).to(atom_vec.dtype)  # (n_systems, 1)
         gate = 1.0 + self.gap_gate_net(gap)                                 # (n_systems, n_target)
         gate_atoms = gate[system_index]                                     # (n_real_atoms, n_target)
