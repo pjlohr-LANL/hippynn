@@ -43,7 +43,8 @@ class ModelBComposedPredictor:
     def __init__(self, modelA_dir, modelB_dir, head_module_dir, *,
                  pairs=("12", "13", "23"), energy_offset=None,
                  device="auto", dtype="float64", ground_state_force=True,
-                 expected_species=EXPECTED_SPECIES):
+                 expected_species=None):
+        expected_species = EXPECTED_SPECIES if expected_species is None else tuple(expected_species)
         self.pairs = list(pairs)
         self._pair_states = sorted({int(c) for p in self.pairs for c in p})  # e.g. 1,2,3
         statesA = sorted(set([0]) | set(self._pair_states))                  # 0..3 for A

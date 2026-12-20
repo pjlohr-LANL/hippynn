@@ -108,7 +108,20 @@ def main():
 
     enodes = [by_db(f"sE{s}") for s in states]
     fnodes = [by_db(f"F{s}") for s in states]
-    pruned = GraphModule([Zn, Rn], enodes + fnodes).to(dev)
+    # Frozen CPP9 inputs need first derivatives only. Keep the checkpoint's
+    # own nodes whenever they define forces differently (including the sign).
+    derive = False
+    if t == "cpp9":
+        from hippynn import settings
+        from hippynn.graphs.nodes.physics import GradientNode
+        from hippynn.layers.excited import multistate_forces
+
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        settings.WARN_LOW_DISTANCES = False
+        derive = all(isinstance(f, GradientNode) and getattr(f, "sign", None) == -1
+                     and f.parents == (energy, Rn) for energy, f in zip(enodes, fnodes, strict=True))
+    pruned = GraphModule([Zn, Rn], enodes if derive else enodes + fnodes).to(dev).eval()
     fdtype = next(p.dtype for p in pruned.parameters() if p.is_floating_point())
 
     R = np.load(f"{DATA}/acn_R.npy"); Z = np.load(f"{DATA}/acn_Z.npy")
@@ -124,10 +137,16 @@ def main():
         e = min(c + a.chunk, N)
         Zt = torch.as_tensor(Z[c:e], dtype=torch.long, device=dev)
         Rt = torch.as_tensor(R[c:e], dtype=fdtype, device=dev)
-        out = pruned(Zt, Rt)
+        out = pruned(Zt, Rt.requires_grad_(True))
+        if derive:
+            energies = torch.stack([value.reshape(e - c) for value in out], dim=1)
+            forces = multistate_forces(energies, Rt, create_graph=False)
+            out = (*out, *forces.unbind(1))
+            del forces, energies
         for k, s in enumerate(states):
             sE[s][c:e] = out[k].detach().cpu().numpy().reshape(-1)
             F[s][c:e] = out[ns + k].detach().cpu().numpy().reshape(-1, n_atoms, 3)
+        del out
         print(f"  frames {c}-{e}", flush=True)
 
     for i, j in PAIRS:
@@ -154,6 +173,8 @@ def main():
                 _hh.update(_b)
         _h = _hh.hexdigest()
         _js.dump({"modelA_dir": os.path.realpath(MODEL), "best_model_sha256": _h,
+                  "interaction_schedule": os.environ.get("HIPPYNN_INTERACTION_SCHEDULE"),
+                  "chunk": a.chunk, "first_derivatives_only": derive,
                   "stamped": _tm.strftime("%Y-%m-%dT%H:%M:%S%z")},
                  open(os.path.join(OUT, "genA_source.json"), "w"), indent=2)
         print(f"[genA] stamped genA_source.json modelA={MODEL} sha256={_h[:16]} (train-A == deploy-A record)", flush=True)

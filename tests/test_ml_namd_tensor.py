@@ -62,14 +62,17 @@ def make_graph(kind, sign=-1):
 
 @pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_composed_tensor(predictors, tmp_path, device, dtype):
+@pytest.mark.parametrize("cpp9", [False, True])
+def test_composed_tensor(predictors, tmp_path, device, dtype, cpp9):
     mod, composed = predictors
     for kind in ("A", "B"):
         save_checkpoint(tmp_path / kind, make_graph(kind))
+    species = (6,) * 54 + (1,) * 36 if cpp9 else mod.EXPECTED_SPECIES
+    kwargs = {"expected_species": species} if cpp9 else {}
     model = composed(tmp_path / "A", tmp_path / "B", SRC, pairs=("12",), device=device,
-                     dtype=dtype, ground_state_force=False)
-    z = torch.tensor(mod.EXPECTED_SPECIES, device=device).repeat(2, 1)
-    r = torch.linspace(0.1, 1.7, 90, device=device, dtype=getattr(torch, dtype)).reshape(2, 15, 3)
+                     dtype=dtype, ground_state_force=False, **kwargs)
+    z = torch.tensor(species, device=device).repeat(2, 1)
+    r = torch.linspace(0.1, 1.7, 6 * len(species), device=device, dtype=getattr(torch, dtype)).reshape(2, -1, 3)
 
     with torch.no_grad():
         out = model.predict_tensor(z, r)
