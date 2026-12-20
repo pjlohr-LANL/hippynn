@@ -1,7 +1,9 @@
 """Run with python -m unittest discover -s examples/ml_namd/examples/cpp9."""
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import sys
 from types import SimpleNamespace
@@ -15,6 +17,40 @@ w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_benchmark_launcher_isolates_both_stages(self):
+        """Use a stand-in for Python to check the Slurm command without a GPU."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            run = root/'prepared'
+            repo = w.ROOT.parents[1]
+            launcher = Path(__file__).with_name('run.sbatch').resolve()
+            stub = root/'python'
+            stub.write_text('#!/bin/bash\n[[ "$1" == -c ]] && exit 0\n'
+                            'printf "%s\\n" "$@" >> "$RUN.args"\n')
+            stub.chmod(0o700)
+            env = dict(PATH=os.environ['PATH'], SLURM_SUBMIT_DIR=str(repo), PY=str(stub),
+                       RUN=str(run), BENCH_DIR=str(root/'results'))
+            for stage, pool in [('A', 'pool'), ('B', 'genA_pool')]:
+                source = run/pool
+                source.mkdir(parents=True)
+                (source/'acn_R.npy').touch()
+                if stage == 'B':
+                    env.update(STAGE='B', BATCHES='2 8')
+                    result = subprocess.run(['bash', launcher], cwd=root, env=env, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b'gena', result.stdout)
+                    for key in ('GDV', 'GAP'):
+                        for pair in w.PAIRS:
+                            (source/f'acn_{key}{pair}.npy').touch()
+                subprocess.run(['bash', launcher], cwd=root, env=env, check=True, capture_output=True)
+                out, = (root/'results').glob(f'{stage}-*')
+                self.assertEqual((out/pool).resolve(), source)
+                args = (root/'prepared.args').read_text().splitlines()
+                self.assertEqual(args[1:], ['profile', '--stage', stage, '--run', str(out),
+                                             '--batches', *env.get('BATCHES', '1 16 64').split()])
+                (root/'prepared.args').unlink()
+                self.assertFalse((run/f'{stage}.inp').exists())
+
     def test_duplicate_split_and_reproducibility(self):
         rng=np.random.default_rng(4)
         R=rng.normal(size=(200,90,3)); R=np.concatenate([R,R+12])
@@ -45,7 +81,8 @@ class WorkflowTests(unittest.TestCase):
             run = Path(d)
             (run/'pool').mkdir()
             np.save(run/'pool/acn_R.npy', np.zeros((40, 90, 3)))
-            args = SimpleNamespace(run=run, stage='A', epochs=1, resume=False, device='cuda')
+            args = SimpleNamespace(run=run, stage='A', epochs=1, resume=False, device='cuda',
+                                   batches=[1, 16, 32, 64])
 
             def profile_case(cmd, **kwargs):
                 options = dict(zip(cmd[3::2], cmd[4::2], strict=True))
@@ -60,14 +97,19 @@ class WorkflowTests(unittest.TestCase):
                 w.write_json(run/'profile_case.json', dict(
                     mode=mode, batch=batch, backend=backend, schedule=schedule, premix_kernels=kernels,
                     peak_reserved=81 if batch > 16 and mode == 'eval' else 80, total=100,
+                    peak_allocated=50, kernel_families={'USE_PREMIX_KERNELS': [kernels]},
                     seconds=0.01 if bad else (1.0 if tiled else (2.0 if schedule=='premix' else 3.0))))
                 return SimpleNamespace(returncode=0)
 
-            with patch.object(w, 'source_commit', return_value='tested'):
+            with patch.object(w, 'source_commit', return_value='tested'), \
+                    patch.object(w, 'profile_device', return_value={'gpu': 'A100'}):
                 with patch.object(w.subprocess, 'run', side_effect=profile_case):
                     w.profile(args)
                 result = json.loads((run/'profile_A.json').read_text())
                 self.assertEqual(result['batch'], 16)
+                self.assertEqual(result['kernel_families']['USE_PREMIX_KERNELS'], ['triton_tiled'])
+                self.assertTrue((run/'profile_A.csv').is_file())
+                self.assertTrue((run/'profile_A_triton_heuristic_triton_16_train.log').is_file())
                 self.assertTrue((run/'parity_failure_A_triton_premix_triton_tiled_1.json').exists())
                 self.assertFalse(list(run.glob('profile_*_64_train.log')))
                 with patch.object(w.subprocess, 'run') as generate:
@@ -78,9 +120,47 @@ class WorkflowTests(unittest.TestCase):
                 env = train.call_args.kwargs['env']
                 self.assertEqual(env['HIPPYNN_USE_PREMIX_KERNELS'], 'triton_tiled')
                 self.assertEqual(env['HIPPYNN_INTERACTION_SCHEDULE'], 'heuristic')
+                with patch.object(w, 'profile_device', return_value={'gpu': 'MI250X'}):
+                    with self.assertRaisesRegex(ValueError, 'Reprofile'):
+                        w.train(args)
             with patch.object(w, 'source_commit', return_value='newer'):
                 with self.assertRaisesRegex(ValueError, 'Reprofile'):
                     w.train(args)
+
+    def test_reference_oom_requires_full_batch_parity(self):
+        """A passing small batch cannot qualify a larger, unchecked batch."""
+        import torch
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            (run/'genA_pool').mkdir()
+            np.save(run/'genA_pool/acn_R.npy', np.zeros((8, 90, 3)))
+            args = SimpleNamespace(run=run, stage='B', batches=[1, 4, 8])
+
+            def run_case(a, case, mode, chunk=None):
+                size = case['batch']
+                if case['backend'] == 'False' and size > 1:
+                    if mode != 'reference' or size == 8 or chunk > 1:
+                        return False
+                if mode != 'eval':
+                    torch.save({'outputs': {'e': torch.ones(size)}, 'gradients': {'w': torch.ones(1)}},
+                               w.parity_path(run, a.stage, **case))
+                w.write_json(run/'profile_case.json', dict(
+                    **case, mode=mode, seconds=1., peak_allocated=10, peak_reserved=20,
+                    total=100, kernel_families={}))
+                return True
+
+            with patch.object(w, 'profile_device', return_value={'gpu': 'A100'}), \
+                    patch.object(w, 'source_commit', return_value='test'), \
+                    patch.object(w, 'run_profile_case', side_effect=run_case):
+                w.profile(args)
+                winner = w.read_profile(run, 'B')
+                self.assertEqual((winner['batch'], winner['parity_batch'], winner['reference_chunk']), (4, 4, 1))
+                cases = json.loads((run/'profile_B_cases.json').read_text())
+                self.assertTrue(any(r['batch']==8 and r['result']=='no_reference' for r in cases))
+                with patch.object(w, 'run_profile_case', side_effect=RuntimeError('interrupted')):
+                    with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                        w.profile(args)
+                self.assertFalse((run/'profile_B.json').exists())
 
     def test_phase_scores(self):
         truth=np.arange(24).reshape(2,12)
@@ -177,6 +257,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(any(p.grad is not None for p in modules.model.parameters()))
             reference=w.gradient_snapshot(modules.model)
             self.assertTrue(reference)
+            split = w.recompute_reference(modules.model, modules.loss,
+                                          [data[k] for k in info['inputs']],
+                                          [data[k] for k in info['targets']], chunk=1)
+            torch.testing.assert_close(split['gradients'], reference, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(split['outputs'],
+                                       {n.name: x.detach() for n, x in zip(modules.model.nodes_to_compute, output)},
+                                       atol=1e-4, rtol=1e-4)
             schedule('premix')
             modules.model.zero_grad(set_to_none=True)
             mixed=modules.model(*[data[k] for k in info['inputs']])

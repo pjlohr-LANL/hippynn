@@ -8,19 +8,46 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --time=16:00:00
-#SBATCH --chdir=/users/pjlohr/projects/cpp/training/cpp9-v4-namd
 #SBATCH --output=slurm-%j.log
 set -euo pipefail
-REPO=${REPO:-/users/pjlohr/github/hippynn}
-PY=${PY:-/users/pjlohr/.venvs/cpp9-namd/bin/python}
-RUN=${RUN:-/users/pjlohr/projects/cpp/training/cpp9-v4-namd}
-MODE=${MODE:-smoke}
-export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
-export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 MPLBACKEND=Agg
+REPO=${REPO:-${SLURM_SUBMIT_DIR:-$PWD}}
+PY=${PY:-${VENV:-$HOME/.venvs/cpp9-kernels}/bin/python}
+RUN=${RUN:-$HOME/projects/cpp/training/cpp9-v4-namd}
+MODE=${MODE:-benchmark}
 cd "$REPO"
-"$PY" -c 'import sys,torch,triton,hippynn,pandas,ase; assert sys.version_info >= (3,14); assert torch.cuda.is_available(); print(torch.__version__,torch.cuda.get_device_name(),hippynn.__file__)'
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 MPLBACKEND=Agg PYTHONHASHSEED=42 PYTHONNOUSERSITE=1
 WORKFLOW=examples/ml_namd/examples/cpp9/workflow.py
-if [[ "$MODE" == smoke ]]; then
+[[ -f "$WORKFLOW" ]] || { echo 'Submit from the HIPPYNN checkout root or set REPO'; exit 1; }
+[[ "$RUN" = /* ]] || { echo 'RUN must be an absolute path'; exit 1; }
+"$PY" -c 'import sys,torch,triton,hippynn; assert sys.version_info >= (3,14); assert torch.cuda.is_available(); print(torch.__version__,torch.cuda.get_device_name(),hippynn.__file__)'
+if [[ "$MODE" == benchmark ]]; then
+    STAGE=${STAGE:-A}
+    case "$STAGE" in
+        A) pool=pool ;;
+        B) pool=genA_pool ;;
+        *) echo 'STAGE must be A or B'; exit 1 ;;
+    esac
+    [[ -f "$RUN/$pool/acn_R.npy" ]] || { echo "Missing prepared inputs in $RUN/$pool"; exit 1; }
+    if [[ "$STAGE" == B ]]; then
+        for key in GDV GAP; do
+            for pair in 12 13 23; do
+                [[ -f "$RUN/$pool/acn_$key$pair.npy" ]] || {
+                    echo "Missing $key$pair in $RUN/$pool. Run gena with a frozen Model A first."
+                    exit 1
+                }
+            done
+        done
+    fi
+    parent=${BENCH_DIR:-${RUN%/}-benchmarks}
+    mkdir -p "$parent"
+    out=$(mktemp -d "$parent/$STAGE-${SLURM_JOB_ID:-local}-XXXXXXXX")
+    ln -s "$RUN/$pool" "$out/$pool"
+    echo "CPP9 benchmark results in $out"
+    read -ra batches <<< "${BATCHES:-1 16 64}"
+    "$PY" "$WORKFLOW" profile --stage "$STAGE" --run "$out" --batches "${batches[@]}"
+    exit 0
+elif [[ "$MODE" == smoke ]]; then
     SOURCE_RUN=$RUN
     RUN="$RUN-smoke"
     if [[ ! -f "$RUN/dataset.json" ]]; then
@@ -31,8 +58,9 @@ elif [[ "$MODE" == production ]]; then
     [[ -f "$RUN-smoke/evaluation.json" ]] || { echo 'Complete the smoke run first'; exit 1; }
     EPOCHS=300
 else
-    echo 'MODE must be smoke or production'; exit 1
+    echo 'MODE must be benchmark, smoke or production'; exit 1
 fi
+"$PY" -c 'import pandas,ase'
 HIPPYNN_USE_CUSTOM_KERNELS=False HIPPYNN_USE_ENV_KERNELS=pytorch_raw "$PY" -m unittest discover -s examples/ml_namd/examples/cpp9 -v > "$RUN/workflow-tests.log" 2>&1
 export HIPPYNN_USE_CUSTOM_KERNELS=triton
 "$PY" -m pytest -q tests/test_kernels_tensor_envsum.py tests/test_kernels_polynomials.py \

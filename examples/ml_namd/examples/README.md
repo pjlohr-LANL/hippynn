@@ -31,6 +31,10 @@ per-system settings), see [`../docs/bring_your_own_dataset.md`](../docs/bring_yo
 
 ## CPP9 V4
 
+On `feature/excited-state-kernels`, the [A100 benchmark](cpp9/README.md#start-an-a100-benchmark-on-chicoma)
+is the default Slurm mode. It leaves existing training checkpoints untouched.
+Select `MODE=smoke` or `MODE=production` explicitly to train.
+
 The [CPP9 workflow](cpp9/README.md) converts accepted ALF HDF5 labels, trains and
 evaluates a frozen Model A → Model B pair, and profiles the current development
 Triton kernels on Chicoma. It uses a separate environment and external run directories.
