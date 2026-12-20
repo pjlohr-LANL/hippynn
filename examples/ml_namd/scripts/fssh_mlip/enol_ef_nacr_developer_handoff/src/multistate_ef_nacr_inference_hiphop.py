@@ -110,7 +110,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # handoff: head modules sit beside this script
 import direct_nacr_head_v2  # noqa: F401,E402  MUST precede the unpickle
 
-from hippynn.experiment.checkpoints import load_model_from_cwd  # noqa: E402
+try:
+    from hippynn.experiment import load_model_from_active_directory
+except ImportError:  # Original ML-NAMD environment
+    from hippynn.experiment import load_model_from_cwd as load_model_from_active_directory
 from hippynn.graphs import GraphModule  # noqa: E402
 from hippynn.tools import active_directory  # noqa: E402
 
@@ -379,7 +382,7 @@ def main():
     print(f"[geom] {nframes} frame(s), {natoms} atoms")
 
     with active_directory(str(a.model_dir)):
-        model = load_model_from_cwd(map_location="cpu")
+        model = load_model_from_active_directory(map_location="cpu")
     model.eval()
     n_gdv = sum(1 for n in model.input_nodes if str(getattr(n, "db_name", "")).startswith("GDV"))
     print(f"[prune] full graph: {len(model.input_nodes)} inputs ({n_gdv} oracle GDV), "

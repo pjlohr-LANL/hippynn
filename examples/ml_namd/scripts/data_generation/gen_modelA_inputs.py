@@ -8,7 +8,7 @@ is the "genA" step that sits between training Model A and training Model B:
     train Model A  ->  genA (this script)  ->  train Model B
 
 It runs the frozen Model A (E+F provider) over a geometry pool and writes, per state pair (i, j):
-    acn_GDV{ij}.npy = (F_i - F_j), shape (N, 45), float32   -- A-predicted GDV (the GDV{ij} model input)
+    acn_GDV{ij}.npy = (F_i - F_j), shape (N, 3 * n_atoms), float32   -- A-predicted GDV (the GDV{ij} model input)
     acn_GAP{ij}.npy = (sE_j - sE_i), shape (N,),  float64   -- A-predicted gap (the GAP{ij} model input)
 It also symlinks acn_R / acn_Z and the ORACLE acn_dENACR{ij} TARGETS into the output directory, and stamps
 `genA_source.json` with the Model A checkpoint path + sha256 -- the train-A == deploy-A record (the FSSH
@@ -40,7 +40,7 @@ Developer Information
 """
 import os, sys, argparse
 
-os.environ["HIPPYNN_USE_CUSTOM_KERNELS"] = "False"
+os.environ.setdefault("HIPPYNN_USE_CUSTOM_KERNELS", "False")
 import numpy as np, torch
 
 torch.set_default_dtype(torch.float32)   # Model A is float32; float64 + dense HIP-NN can OOM
@@ -50,18 +50,17 @@ _DEFAULT_TRAIN = os.path.join(os.path.dirname(_HERE), "training")   # examples/m
 TRAIN = os.environ.get("GENA_TRAIN_DIR", _DEFAULT_TRAIN)
 sys.path.insert(0, TRAIN)
 
-_orig_load = torch.load
-def _cpu_load(*a, **k):
-    k["map_location"] = torch.device("cpu"); return _orig_load(*a, **k)
-torch.load = _cpu_load
-
 import unified_training, direct_nacr_head_v2, direct_nacr_head  # noqa: E402,F401
 import __main__ as _M
 for _n in dir(unified_training):
     if not _n.startswith("__"):
         setattr(_M, _n, getattr(unified_training, _n))
 from hippynn.graphs import GraphModule
-from hippynn.experiment.checkpoints import load_model_from_cwd
+from hippynn.tools import active_directory
+try:
+    from hippynn.experiment import load_model_from_active_directory
+except ImportError:  # HIPPYNN d260cd5
+    from hippynn.experiment import load_model_from_cwd as load_model_from_active_directory
 
 PAIRS = [(1, 2), (1, 3), (2, 3)]
 
@@ -90,9 +89,8 @@ def main():
     states = sorted({s for p in PAIRS for s in p})   # {1,2,3} for {12,13,23}
     print(f"[genA] TRAIN={TRAIN}\n[genA] MODELA_DIR={MODEL}\n[genA] DATA_DIR={DATA}\n[genA] MODELB_OUT={OUT}", flush=True)
 
-    from hippynn.tools import active_directory
-    with active_directory(MODEL):
-        model = load_model_from_cwd()
+    with active_directory(MODEL, create=False):
+        model = load_model_from_active_directory(map_location="cpu")
 
     def inp(kind):
         for n in model.input_nodes:

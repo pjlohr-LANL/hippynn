@@ -79,16 +79,15 @@ from typing import Any, Dict, List, Optional, Tuple
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 import torch
 
 import hippynn  # type: ignore[import]
 from hippynn import plotting  # type: ignore[import]
 from hippynn.experiment import setup_training, train_model  # type: ignore[import]
-from hippynn.experiment.checkpoints import (  # type: ignore[import]
-    load_checkpoint,
-    load_checkpoint_from_cwd,
-)
+try:
+    from hippynn.experiment import load_checkpoint_from_active_directory
+except ImportError:  # HIPPYNN d260cd5, used for the original examples.
+    from hippynn.experiment import load_checkpoint_from_cwd as load_checkpoint_from_active_directory
 from hippynn.experiment.controllers import (  # type: ignore[import]
     PatienceController,
     RaiseBatchSizeOnPlateau,
@@ -1504,6 +1503,9 @@ class DataDumper(plotting.plotters.Plotter):
     def make_plot(
         self, data_args: Tuple[torch.Tensor, torch.Tensor]
     ) -> plt.Figure:
+        # Inference only needs the class definition to unpickle a trained model.
+        import pandas as pd
+
         pred, true = data_args
         fig = plt.figure()
 
@@ -2651,7 +2653,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
                 # Load checkpoint
                 print("\nLoading checkpoint...")
-                check = load_checkpoint_from_cwd(
+                check = load_checkpoint_from_active_directory(
                     model_device="auto",
                     restart_db=False,
                 )

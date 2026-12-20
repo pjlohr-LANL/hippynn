@@ -41,7 +41,6 @@ import itertools
 import sys
 from pathlib import Path
 
-import numpy as np
 import torch
 
 # Path assumptions (documented above): repo ROOT two levels up, and the developer-handoff src dir.
@@ -141,6 +140,7 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
             model_dir,
             HANDOFF / "src",
             states=self.model_states,
+            force_states=self.labels,
             pairs=self.model_pairs,
             device=device,
             dtype="float64",
@@ -157,6 +157,7 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
     def initialize(self, mol, remove_com=None, learned_parameters=None, *args, **kwargs):
         """PySEQM hook: set up states/coeffs/DOF, seed velocities (nac_dot_v needs v at t=0), then defer."""
         self._setup_states(mol)
+        self._validated_species = None
         self._init_coeffs(mol)
         self.set_dof(mol)
         self.initialize_velocity(mol)  # nac_dot_v needs v at t=0
@@ -215,9 +216,12 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
         """
         del learned_parameters, kwargs
         self._setup_states(mol)
-        pred = self.predictor.predict(
-            mol.species.cpu().numpy(), mol.coordinates.detach().cpu().numpy(), gdv_source="forces"
+        # Species are fixed for the trajectory. Validate on the first call and
+        # when PySEQM replaces the batch, avoiding a host sync at each step.
+        pred = self.predictor.predict_tensor(
+            mol.species, mol.coordinates, check_species=mol.species is not getattr(self, "_validated_species", None)
         )
+        self._validated_species = mol.species
         dev, dtype, (n, a) = mol.coordinates.device, mol.coordinates.dtype, mol.coordinates.shape[:2]
         # Option B (matched termination): MLIP never runs SCF/CIS, so give master batch-shaped
         # all-converged flags -> failed is all-False (batch), gap_stop fires on the S0-S1 gap.
@@ -248,10 +252,10 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
             # with NO floor and NO clamp. Training dENACR = NAC * (E_j - E_i); divide by the RAW gap.
             # (The old `np.maximum(gap, 1e-8)` clipped inverted/negative gaps to 1e-8, exploding NAC->~1e8
             #  and NACT->~1e6 -> amplitude NaN -> frozen hopping. The raw gap magnitude is ~0.01 eV, finite.)
-            gap = np.asarray(pred["sE"][sj]) - np.asarray(pred["sE"][si])
-            nac[i, j] = torch.as_tensor(
-                (np.asarray(pred["dENACR"][name]) / gap[:, None]).reshape(n, a, 3), dtype=dtype, device=dev
-            )
+            gap = pred.get("gap_pair", {}).get(name)
+            if gap is None:
+                gap = pred["sE"][sj] - pred["sE"][si]
+            nac[i, j] = (pred["dENACR"][name] / gap[:, None]).reshape(n, a, 3).to(device=dev, dtype=dtype)
         mol.nac = self._phase_match(nac)
         mol.nac_dot = self._nac_dot_from_vectors(mol, mol.nac)
         self._cache_new = {"energies": cis, "ground_energy": e0, "nac_vec": mol.nac, "nac_dot": mol.nac_dot}

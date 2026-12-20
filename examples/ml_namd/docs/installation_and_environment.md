@@ -1,5 +1,9 @@
 # Installation and environment guide
 
+This page records the historical stack for the original calculations. To develop
+or benchmark the current branch, use [the current checkout instructions](excited_state_performance.md).
+Keep the reference environment and checkout separate.
+
 Step-by-step setup for the Python environment the pipeline uses. The pinned versions and a checker live
 in `../env/` (`requirements.txt`, `verify_env.py`).
 
@@ -46,15 +50,14 @@ Do this before anything else so the rest of the stack resolves against the corre
 pip install -r ../env/requirements.txt
 ```
 
-**3.4 Install HIPPYNN editable at the pinned commit.** This repository is the HIPPYNN checkout:
+**3.4 Install the original HIPPYNN in a separate worktree.** From the repository root, use
 
 ```bash
-# from the repository root
-git checkout d260cd5        # or your working branch, which is based on it
-pip install -e .
+git worktree add --detach ../hippynn-reference d260cd5
+python -m pip install -e ../hippynn-reference
 ```
 
-If you keep HIPPYNN elsewhere, `git clone`, `git checkout d260cd5`, `pip install -e .` there instead.
+Run the original example scripts from their reference revision in a separate directory.
 
 **3.5 Install PySEQM editable at the pinned commit.**
 
@@ -79,7 +82,7 @@ trusting the environment for real work.
 
 | Variable | Value | Why |
 |---|---|---|
-| `HIPPYNN_USE_CUSTOM_KERNELS` | `False` | float64 graphs; the triton kernels are not float64 paths and the systems are tiny (15 atoms) |
+| `HIPPYNN_USE_CUSTOM_KERNELS` | `False` | Preserves the reference backend for the original float64 calculations |
 | `OMP_NUM_THREADS` (and `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`) | `1` | one FSSH@PYSEQM reference trajectory per physical core (no oversubscription) |
 
 ## 5. Notes

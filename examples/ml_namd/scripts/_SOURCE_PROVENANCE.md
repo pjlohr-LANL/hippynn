@@ -18,6 +18,9 @@ clarity while preserving numerical behavior. They map to the pipeline stages as 
   `targeted_scaled_nacr_pairs = 12 13 23`).
 - `training/direct_nacr_head_v3.py` — the GDV+gap-aware dENACR head (Model B v3).
   `direct_nacr_head.py` / `_v2.py` are earlier variants kept for provenance.
+- The [predictor directory](fssh_mlip/enol_ef_nacr_developer_handoff/) retains the
+  original training module names for checkpoint imports. Those files now forward to
+  `training/`, so training and FSSH use the same head implementation.
 - `training/joint_state_nacr_loss.py` — the joint per-state phase loss node; required at load time to
   unpickle any joint-loss Model B.
 - `fssh_mlip/hippynn_fssh.py` — the FSSH engine with the GPU-vectorized `_phase_match`.

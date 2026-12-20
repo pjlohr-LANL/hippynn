@@ -10,7 +10,7 @@ This wrapper does the two-stage forward exactly as B was TRAINED (teacher-forced
 on A's outputs), but now self-consistently for OOD geometries:
 
   Stage A  (frozen Model A, E+F):  Z,R -> sE_s, F_s          (states 0..3)
-           GDV_ij = F_i - F_j      (build_gdv_from_forces, bitwise as genA)
+           GDV_ij = F_i - F_j      (subtract in float64, round to float32 as in genA)
            GAP_ij = sE_j - sE_i    (eV)
   Stage B  (Model B, v3 NACR):     Z,R,GDV,GAP -> dENACR_ij
            d_ij   = dENACR_ij / GAP_ij   (un-scale with A's gap; B has no energy)
@@ -34,22 +34,24 @@ __date__ = "Sep-01-2026"
 __project__ = "ml_namd"
 
 import numpy as np
+import torch
 
-from hiphop_predictor_v3 import HiphopPredictorV3, build_gdv_from_forces, N_ATOMS
+from hiphop_predictor_v3 import HiphopPredictorV3, as_numpy, pair_differences, EXPECTED_SPECIES
 
 
 class ModelBComposedPredictor:
     def __init__(self, modelA_dir, modelB_dir, head_module_dir, *,
                  pairs=("12", "13", "23"), energy_offset=None,
-                 device="auto", dtype="float64", expected_species=None):
+                 device="auto", dtype="float64", ground_state_force=True,
+                 expected_species=EXPECTED_SPECIES):
         self.pairs = list(pairs)
         self._pair_states = sorted({int(c) for p in self.pairs for c in p})  # e.g. 1,2,3
         statesA = sorted(set([0]) | set(self._pair_states))                  # 0..3 for A
 
         kwA = dict(states=statesA, pairs=(), energies=True, forces=True,
-                   nacr=False, device=device, dtype=dtype)
-        if expected_species is not None:
-            kwA["expected_species"] = expected_species
+                   nacr=False, device=device, dtype=dtype, expected_species=expected_species)
+        if not ground_state_force:
+            kwA["force_states"] = self._pair_states
         if energy_offset is not None:
             kwA["energy_offset"] = float(energy_offset)
         # Model A = pure E+F: no NACR/GDV/GAP nodes, so nacr=False (no GDV inputs,
@@ -62,8 +64,7 @@ class ModelBComposedPredictor:
         self.predB = HiphopPredictorV3(
             modelB_dir, head_module_dir, states=(), pairs=self.pairs,
             energies=False, forces=False, nacr=True, allow_forces_gdv=False,
-            device=device, dtype=dtype,
-            **({"expected_species": expected_species} if expected_species is not None else {}))
+            device=device, dtype=dtype, expected_species=expected_species)
         if not self.predB._has_gap:
             raise ValueError(
                 "Model B has no GAP inputs -> not a gap-gated v3 head; "
@@ -73,18 +74,15 @@ class ModelBComposedPredictor:
         """Compose A -> B. Returns dict with A's sE/E_abs/F/gap AND B's dENACR,
         plus out['gap_pair'][pair] (A's gap used to scale) and out['gdv'][pair]
         (A-forces GDV fed to B). All numpy."""
-        # ---- Stage A: energies + forces (self-consistent) ----
-        outA = self.predA.predict(Z, R, check_species=check_species)
+        return as_numpy(self.predict_tensor(Z, R, check_species=check_species))
 
-        fdict = {s: outA["F"][s] for s in self._pair_states}
-        gdv = build_gdv_from_forces(self.pairs, fdict)                     # {p:(N,45) f32}
-        gap = {p: (outA["sE"][int(p[1])].astype(np.float64)
-                   - outA["sE"][int(p[0])].astype(np.float64))
-               for p in self.pairs}                                       # {p:(N,)} eV
-
-        # ---- Stage B: dENACR from A's GDV+GAP ----
-        outB = self.predB.predict(Z, R, gdv_source="file", gdv=gdv,
-                                  gap_source="file", gap=gap, check_species=False)
+    def predict_tensor(self, Z, R, *, check_species=True):
+        """Compose the two models without transferring intermediate results to the host."""
+        outA = self.predA.predict_tensor(Z, R, check_species=check_species)
+        gdv = pair_differences(self.pairs, outA["F"], forces=True)
+        gap = pair_differences(self.pairs, outA["sE"])
+        outB = self.predB.predict_tensor(Z, R, gdv_source="file", gdv=gdv,
+                                         gap_source="file", gap=gap, check_species=False)
 
         out = {"sE": outA["sE"], "E_abs": outA["E_abs"], "F": outA["F"],
                "gap": outA.get("gap", {}), "dENACR": outB["dENACR"],
@@ -95,6 +93,8 @@ class ModelBComposedPredictor:
 
     def derivative_coupling(self, out, pair):
         """d_ij = dENACR_ij / GAP_ij using A's per-pair gap. inf where |gap| tiny."""
+        if torch.is_tensor(out["gap_pair"][pair]):
+            return out["dENACR"][pair].double() / out["gap_pair"][pair][:, None]
         gap = out["gap_pair"][pair].astype(np.float64)[:, None]
         with np.errstate(divide="ignore", invalid="ignore"):
             return out["dENACR"][pair].astype(np.float64) / gap

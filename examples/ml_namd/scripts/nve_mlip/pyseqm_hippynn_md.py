@@ -23,7 +23,7 @@ the FULL unpruned graph and passed (a held-out validation run: all 22 quantities
 
 OTHER DEPARTURES FROM THE STOCK SCRIPT
 --------------------------------------
-1. `load_model_from_cwd()` not `load_checkpoint_from_cwd()`. The latter wants
+1. Use the model loader for inference. The full checkpoint loader wants
    `best_checkpoint.pt` (1.29 GB); the inference bundle ships only
    `experiment_structure.pt` + `best_model.pt` (736 MB), which is all the former needs.
 2. `patch_pickle_for_hippynn()` is DELETED. The pickle references no `__main__`
@@ -71,15 +71,11 @@ os.environ.setdefault("HIPPYNN_USE_CUSTOM_KERNELS", "False")
 
 import torch
 
-# scripts/inference/<this file>  ->  parents[2] == repo root
+# scripts/nve_mlip/<this file>  ->  parents[2] == ml_namd
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # `direct_nacr_head_v2` must be importable as a TOP-LEVEL module before torch.load
 # unpickles experiment_structure.pt (the pickle references it by module path).
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "train"))
-# the cluster: repo scripts/train lives on /users even when this driver runs from <SCRATCH>.
-_TRAIN_DIR = "<ML_NAMD_ROOT>/scripts/train"
-if os.path.isdir(_TRAIN_DIR):
-    sys.path.insert(0, _TRAIN_DIR)
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "training"))
 import direct_nacr_head_v2  # noqa: F401,E402
 # Models trained by the current unified_training.py (run as __main__) pickle a
 # reference to __main__.DataDumper; inject unified_training's symbols into __main__
@@ -93,7 +89,10 @@ try:
 except Exception as _e:  # noqa: BLE001
     print(f"[warn] unified_training __main__ inject skipped: {_e}")
 
-from hippynn.experiment.checkpoints import load_model_from_cwd  # noqa: E402
+try:
+    from hippynn.experiment import load_model_from_active_directory
+except ImportError:  # HIPPYNN d260cd5
+    from hippynn.experiment import load_model_from_cwd as load_model_from_active_directory
 from hippynn.graphs import GraphModule  # noqa: E402
 from hippynn.tools import active_directory  # noqa: E402
 
@@ -224,8 +223,8 @@ class HIPPYNN_ESDriver(torch.nn.Module):
         # NVE/NVT -- the other conservative_force accesses are XL_BOMD/XL_ESMD only.
         self.conservative_force = SimpleNamespace(energy=SimpleNamespace(md=False))
 
-        with active_directory(model_dir):
-            model = load_model_from_cwd(map_location="cpu")
+        with active_directory(model_dir, create=False):
+            model = load_model_from_active_directory(map_location="cpu")
         model.eval()
 
         def by_db_name(nodes, name):

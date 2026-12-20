@@ -113,7 +113,10 @@ class HiphopPredictor:
         import direct_nacr_head_v2  # noqa: F401
 
         import torch
-        from hippynn.experiment.checkpoints import load_model_from_cwd
+        try:
+            from hippynn.experiment import load_model_from_active_directory
+        except ImportError:  # Original ML-NAMD environment
+            from hippynn.experiment import load_model_from_cwd as load_model_from_active_directory
         from hippynn.graphs import GraphModule
         from hippynn.tools import active_directory
         self._torch = torch
@@ -123,7 +126,7 @@ class HiphopPredictor:
         self.device = torch.device(device)
 
         with active_directory(str(model_dir)):
-            self._model = load_model_from_cwd(map_location="cpu")
+            self._model = load_model_from_active_directory(map_location="cpu")
         self._model.eval()
 
         self._in = self._model.input_nodes
