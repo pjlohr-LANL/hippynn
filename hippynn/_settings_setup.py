@@ -162,8 +162,9 @@ DEFAULT_SETTINGS = {
     "DEPRECATION_WARNINGS": ("simple", deprecation_handler),
     "USE_ENV_KERNELS": ("auto", kernel_handler),
     "USE_TENSOR_ENV_KERNELS": ("auto", kernel_handler),
+    "USE_PREMIX_KERNELS": ("auto", kernel_handler),
     "USE_INDEXMUL_KERNELS": ("auto", kernel_handler),
-    "INTERACTION_SCHEDULE": ("postmix", schedule_handler),
+    "INTERACTION_SCHEDULE": ("auto", schedule_handler),
     "TRITON_AUTOTUNE": ("fast", autotune_handler),
     "USE_POLYNOMIAL_KERNELS": ("auto", kernel_handler),
 }

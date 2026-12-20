@@ -1,12 +1,13 @@
 """
 Custom kernels for the HIP-NN interaction sum and HIP-HOP-NN invariants.
 
-This module provides implementations in pytorch, numba, cupy, and triton.
+This module provides implementations in pytorch, numba, cupy, and triton,
+and of indexmul and the polynomials in Metal (``"mps"``) for Apple GPUs.
 
 Pytorch implementations take extra memory, but launch faster than numba kernels.
 Numba kernels use far less memory, but do come with some launching overhead on GPUs.
 For the ordinary environment sums, we recommend triton on the GPU and numba on
-the CPU. The triton implementation uses numba on the CPU if it is available,
+the CPU. The triton and mps implementations use numba on the CPU if it is available,
 and pytorch otherwise. We need numba to import the cupy implementation.
 
 On import, this module attempts to set the custom kernels as specified by the
@@ -21,6 +22,7 @@ Use ``USE_ENV_KERNELS`` rather than ``USE_CUSTOM_KERNELS`` to select ``"sparse"`
 for envsum, sensesum and featsum. Set ``USE_INDEXMUL_KERNELS`` to ``"sparse"`` to use
 sparse pytorch matrix multiplication for indexmul. For tensor_envsum we prefer ``"triton_indexmul"``
 when available. Set ``USE_TENSOR_ENV_KERNELS`` to ``"envsum"`` to use the ordinary envsum.
+Set ``USE_PREMIX_KERNELS`` to ``"pytorch"`` to use the active indexmul for mixmsg and angsum.
 
 For more information, see :doc:`/user_guide/ckernels`
 
@@ -42,10 +44,10 @@ from contextlib import contextmanager
 from typing import Union
 import torch
 from .. import settings
-from .registry import MessagePassingKernels, TensorMessagePassingKernels, IndexMulKernels, PolynomialKernels
+from .registry import MessagePassingKernels, TensorMessagePassingKernels, PremixKernels, IndexMulKernels, PolynomialKernels
 from .env import env_pytorch
 from .indexed_bilinear import indexmul_pytorch
-from . import indexmul_operations  # Registers envsum, sensesum and featsum using indexmul.
+from . import indexmul_operations  # Registers envsum, sensesum, featsum, mixmsg and angsum using indexmul.
 from .tensor_env import tensor_env_pytorch
 from .polynomials import polynomials_pytorch
 from .polynomials.autograd_wrapper import clear_polynomial_cache as _clear_polynomial_cache
@@ -123,11 +125,21 @@ def populate_custom_kernel_availability():
                     from .indexed_bilinear import indexmul_triton
                 with _try_kernel_import("Triton", "tensor_env_triton"):
                     from .tensor_env import tensor_env_triton
+                with _try_kernel_import("Triton", "premix_triton"):
+                    from .tensor_env import premix_triton
                 with _try_kernel_import("Triton", "polynomials_triton"):
                     from .polynomials import polynomials_triton
                 if torch.version.hip is None:
                     with _try_kernel_import("Triton", "polynomials_codegen"):
                         from .polynomials import polynomials_codegen
+
+    # Apple GPUs. PyTorch compiles the Metal shaders, so there is no extra package to import.
+    if torch.backends.mps.is_available():
+        available.append("mps")
+        with _try_kernel_import("PyTorch MPS", "indexmul_mps"):
+            from .indexed_bilinear import indexmul_mps
+        with _try_kernel_import("PyTorch MPS", "polynomials_mps"):
+            from .polynomials import polynomials_mps
 
     CUSTOM_KERNELS_AVAILABLE[:] = available
     return CUSTOM_KERNELS_AVAILABLE
@@ -142,6 +154,8 @@ def set_custom_kernels(active: Union[bool, str] = True) -> str:
         - :func:`hippynn.custom_kernels.sensesum`
         - :func:`hippynn.custom_kernels.featsum`
         - :func:`hippynn.custom_kernels.tensor_envsum`
+        - :func:`hippynn.custom_kernels.mixmsg`
+        - :func:`hippynn.custom_kernels.angsum`
         - :func:`hippynn.custom_kernels.indexmul`
         - :func:`hippynn.custom_kernels.hop_invariants`
 
@@ -151,19 +165,19 @@ def set_custom_kernels(active: Union[bool, str] = True) -> str:
     polynomials we try ``"triton_codegen"`` before ``"triton"``.
 
     You can select particular implementations by changing ``USE_ENV_KERNELS``,
-    ``USE_TENSOR_ENV_KERNELS``, ``USE_INDEXMUL_KERNELS`` or ``USE_POLYNOMIAL_KERNELS``
-    before calling this function. To use the current value of ``USE_CUSTOM_KERNELS``,
+    ``USE_TENSOR_ENV_KERNELS``, ``USE_PREMIX_KERNELS``, ``USE_INDEXMUL_KERNELS`` or
+    ``USE_POLYNOMIAL_KERNELS`` before calling this function. To use the current value of ``USE_CUSTOM_KERNELS``,
     pass it as the argument ``active``. See :doc:`/user_guide/settings`.
 
     :param active: package name or ``"auto"``. True (the default) requires at least one
-        recommended implementation from triton, cupy or numba. False is equivalent to ``"pytorch"``.
+        recommended implementation from triton, cupy, mps or numba. False is equivalent to ``"pytorch"``.
     :return: the selected package. With automatic selection we report the first package
-        with a recommended implementation, in order of preference: triton, cupy, numba, pytorch.
+        with a recommended implementation, in order of preference: triton, cupy, mps, numba, pytorch.
     :raises CustomKernelError: if a required package or implementation is unavailable
     """
     populate_custom_kernel_availability()
 
-    global envsum, sensesum, featsum, tensor_envsum, indexmul, hop_invariants, CUSTOM_KERNELS_ACTIVE
+    global envsum, sensesum, featsum, tensor_envsum, mixmsg, angsum, indexmul, hop_invariants, CUSTOM_KERNELS_ACTIVE
 
     if active is False:
         active = "pytorch"
@@ -175,11 +189,13 @@ def set_custom_kernels(active: Union[bool, str] = True) -> str:
         # Report the preferred backend with at least one recommended implementation.
         # Still pass "auto" to each family: if e.g. only the triton polynomials
         # failed to import, we can use numba for those and triton for the rest.
-        families = MessagePassingKernels, TensorMessagePassingKernels, IndexMulKernels, PolynomialKernels
+        families = MessagePassingKernels, TensorMessagePassingKernels, PremixKernels, IndexMulKernels, PolynomialKernels
         recommended = {
             name.partition("_")[0] for family in families for name in family.get_available_implementations() if name in family.recommended
         }
-        backend = next(pkg for pkg in ("triton", "cupy", "numba", "pytorch") if pkg in recommended and pkg in CUSTOM_KERNELS_AVAILABLE)
+        backend = next(
+            pkg for pkg in ("triton", "cupy", "mps", "numba", "pytorch") if pkg in recommended and pkg in CUSTOM_KERNELS_AVAILABLE
+        )
         if backend == "pytorch":
             if active is True:
                 raise CustomKernelError("Custom kernels were required, but no recommended acceleration is available.")
@@ -197,6 +213,7 @@ def set_custom_kernels(active: Union[bool, str] = True) -> str:
     # A bad setting in any family should leave all the previous selections in place.
     env_kernels = MessagePassingKernels.select_implementation(active)
     tensor_kernels = TensorMessagePassingKernels.select_implementation(active)
+    premix_kernels = PremixKernels.select_implementation(active)
     indexmul_kernels = IndexMulKernels.select_implementation(active)
     polynomial_kernels = PolynomialKernels.select_implementation(active)
 
@@ -204,6 +221,8 @@ def set_custom_kernels(active: Union[bool, str] = True) -> str:
     sensesum = env_kernels.sensesum
     featsum = env_kernels.featsum
     tensor_envsum = tensor_kernels.tensor_envsum
+    mixmsg = premix_kernels.mixmsg
+    angsum = premix_kernels.angsum
     indexmul = indexmul_kernels.indexmul
     hop_invariants = polynomial_kernels.hop_invariants
     CUSTOM_KERNELS_ACTIVE = backend
@@ -234,6 +253,8 @@ envsum = None  #: See :func:`hippynn.custom_kernels.env.env_pytorch.envsum` for 
 sensesum = None  #: See :func:`hippynn.custom_kernels.env.env_pytorch.sensesum` for more information.
 featsum = None  #: See :func:`hippynn.custom_kernels.env.env_pytorch.featsum` for more information.
 tensor_envsum = None  #: See :func:`hippynn.custom_kernels.tensor_env.tensor_env_pytorch.tensor_envsum` for more information.
+mixmsg = None  #: See :func:`hippynn.custom_kernels.indexmul_operations.mixmsg` for more information.
+angsum = None  #: See :func:`hippynn.custom_kernels.indexmul_operations.angsum` for more information.
 indexmul = None  #: See :func:`hippynn.custom_kernels.indexed_bilinear.indexmul_pytorch.indexmul` for more information.
 hop_invariants = None  #: See :func:`hippynn.custom_kernels.polynomials.polynomials_pytorch.calc_invariants` for more information.
 
@@ -249,6 +270,8 @@ except Exception as error:
     sensesum = env_pytorch.sensesum
     featsum = env_pytorch.featsum
     tensor_envsum = tensor_env_pytorch.tensor_envsum
+    mixmsg = indexmul_operations.mixmsg
+    angsum = indexmul_operations.angsum
     indexmul = indexmul_pytorch.indexmul
     hop_invariants = polynomials_pytorch.calc_invariants
     CUSTOM_KERNELS_ACTIVE = "pytorch"

@@ -112,9 +112,25 @@ New Features:
 - ``custom_kernels.tensor_envsum`` now prefers ``"triton_indexmul"`` when available.
   Set ``USE_TENSOR_ENV_KERNELS`` to ``"envsum"`` for the ordinary environment sum
   or ``"triton"`` for the fused tensor kernel.
-- In scalar HIP-NN and HIP-HOP-NN we can now multiply the features by the interaction
+- Added a Metal implementation of ``custom_kernels.indexmul`` for Apple GPUs (``"mps"``),
+  using ``torch.mps.compile_shader``. With automatic selection we prefer it to numba,
+  and ``envsum``, ``sensesum``, ``featsum`` and ``tensor_envsum`` use it through ``"mps_indexmul"``.
+  Previously automatic selection on Apple GPUs chose numba for the environment sums, which
+  failed for tensors on the GPU. It supports
+  single and half precision and bfloat16, and uses numba on the CPU if it is available.
+- Added a Metal implementation of ``custom_kernels.hop_invariants`` for Apple GPUs (``"mps"``),
+  which generates the same code as ``"triton_codegen"`` in the Metal shading language.
+  With automatic selection we prefer it to numba. It supports the same floating point types
+  as the Metal indexmul.
+- In HIP-NN, HIP-NN-TS and HIP-HOP-NN we can now multiply the features by the interaction
   weights before summing over neighbors (``INTERACTION_SCHEDULE="premix"``) or afterwards
-  (``"postmix"``, the default). Use ``"heuristic"`` or ``"auto"`` to choose the order for each layer.
+  (``"postmix"``). Use ``"heuristic"`` or ``"auto"`` (the default) to choose the order for each layer.
+  Inside ``torch.compile``, these two compare the cost for each pair rather than timing both orders.
+- Added triton kernels for ``custom_kernels.mixmsg`` and ``custom_kernels.angsum``, used in the premix calculation.
+  They load the premixed features once for each atom rather than for each pair, and compute both derivatives
+  together in the backwards pass. Set ``USE_PREMIX_KERNELS`` to ``"pytorch"`` to use indexmul as before.
+- In the first interaction layer of HIP-NN-TS and HIP-HOP-NN, we now use the species to skip the zeros of the one-hot
+  input features in the ``"postmix"`` sum.
 - Added ``TRITON_AUTOTUNE`` to control how many configurations to try for the triton
   interaction kernels (``"off"``, ``"fast"``, ``"moderate"`` or ``"full"``). The default is ``"fast"``.
 - Use ``custom_kernels.clear_caches()`` to clear the cached pair orderings, interaction
@@ -144,6 +160,10 @@ Improvements:
 - ``environment.yml`` replaces ``conda_requirements.txt``, creating a conda environment with all dependencies
   from conda-forge. ``requirements.txt`` is removed, as ``pyproject.toml`` lists the dependencies.
   ``MDAnalysis`` is added to the ``full`` optional dependencies.
+- Added ``hippynn.custom_kernels.indexed_bilinear.test_speed_indexmul`` to compare the speed of the
+  indexmul implementations for each indexmul operation and the derivatives of ``mixmsg`` and ``angsum``,
+  which use the new ``angdot``. The speed test configurations in ``test_env`` now specify
+  the number of tensor components, ``n_alpha``, separately from the number of sensitivities.
 
 
 
