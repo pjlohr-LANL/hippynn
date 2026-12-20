@@ -22,7 +22,8 @@ atomic adds. If k takes only a few values, there is less to gain from sharing th
 Then we can use pair_products_kernel, which doesn't need the pairs sorted by atom.
 
 The table and its gradient have to fit in the registers of one program. For larger
-layers and other floating point types we use the active indexmul instead.
+layers and other floating point types we use the active indexmul instead. The
+optional triton_tiled implementation can split a wide table into two smaller ones.
 """
 
 from itertools import product
@@ -281,12 +282,26 @@ def _supported(n_left, n_right, *operands):
     return left * right <= _MAX_TABLE and all(t.is_cuda and t.dtype == torch.float32 for t in operands)
 
 
-def mixmsg(sense, premixed, pair_second):
+def _mixmsg_tile(sense, premixed, pair_second):
+    return pair_products(premixed, sense, None, [False, False, True], pair_second, premixed.shape[0])[2]
+
+
+def mixmsg(sense, premixed, pair_second, *, tiled=False):
     """See :func:`hippynn.custom_kernels.indexmul_operations.mixmsg`."""
     indexmul_operations._check_mixmsg(sense, premixed, pair_second)
-    if not _supported(*premixed.shape[1:], sense, premixed):
-        return indexmul_operations.mixmsg(sense, premixed, pair_second)
-    return pair_products(premixed, sense, None, [False, False, True], pair_second, premixed.shape[0])[2]
+    n_dist, n_features = premixed.shape[1:]
+    if _supported(n_dist, n_features, sense, premixed):
+        return _mixmsg_tile(sense, premixed, pair_second)
+    # A 20 x 145 table rounds up to 32 x 256. Keep the existing register
+    # budget and cap the extra copies and launches at two feature tiles.
+    if tiled and 128 < n_features <= 256 and _supported(n_dist, 128, sense, premixed):
+        return indexmul_operations._mixmsg_by_feature(sense, premixed, pair_second, width=128, kernel=_mixmsg_tile)
+    return indexmul_operations.mixmsg(sense, premixed, pair_second)
+
+
+def tiled_mixmsg(sense, premixed, pair_second):
+    """Opt into grouped products for tables that fit in two 128-column tiles."""
+    return mixmsg(sense, premixed, pair_second, tiled=True)
 
 
 def angsum(angular, messages, pair_first, n_atoms):
@@ -298,3 +313,4 @@ def angsum(angular, messages, pair_first, n_atoms):
 
 
 triton_premix_kernels = PremixKernels("triton", mixmsg, angsum)
+triton_tiled_premix_kernels = PremixKernels("triton_tiled", tiled_mixmsg, angsum)

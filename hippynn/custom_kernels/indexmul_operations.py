@@ -130,6 +130,12 @@ def _check_mixmsg(sense, premixed, pair_second):
     _check_pair_operands(sense, premixed, pair_second, premixed.shape[0])
 
 
+def _mixmsg_by_feature(sense, premixed, pair_second, *, width, kernel):
+    """Feature columns are independent. Autograd sums the sensitivity gradients from all tiles."""
+    tiles = premixed.split(width, dim=2)
+    return torch.cat([kernel(sense, tile, pair_second) for tile in tiles], dim=1)
+
+
 def _check_angsum(angular, messages, pair_first, n_atoms):
     if angular.ndim != 2 or messages.ndim != 2 or angular.shape[0] != messages.shape[0]:
         raise ValueError("Expected angular[n_pairs, n_tensor] and messages[n_pairs, nf_out]")

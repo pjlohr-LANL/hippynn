@@ -87,7 +87,7 @@ The following settings are available:
      - Not directly, use :func:`~hippynn.custom_kernels.set_custom_kernels`
    * - USE_PREMIX_KERNELS
      - Override USE_CUSTOM_KERNELS for mixmsg and angsum in the premix calculation in HIP-NN-TS and HIP-HOP-NN.
-     - auto, true, false, pytorch, triton
+     - auto, true, false, pytorch, triton, triton_tiled
      - auto
      - Not directly, use :func:`~hippynn.custom_kernels.set_custom_kernels`
    * - USE_INDEXMUL_KERNELS

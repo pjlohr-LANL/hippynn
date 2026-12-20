@@ -23,6 +23,8 @@ for envsum, sensesum and featsum. Set ``USE_INDEXMUL_KERNELS`` to ``"sparse"`` t
 sparse pytorch matrix multiplication for indexmul. For tensor_envsum we prefer ``"triton_indexmul"``
 when available. Set ``USE_TENSOR_ENV_KERNELS`` to ``"envsum"`` to use the ordinary envsum.
 Set ``USE_PREMIX_KERNELS`` to ``"pytorch"`` to use the active indexmul for mixmsg and angsum.
+Set it to ``"triton_tiled"`` to try two grouped mixmsg calls on wide float32 GPU
+tables such as 20 by 145. Automatic selection keeps the single-call implementation.
 
 For more information, see :doc:`/user_guide/ckernels`
 

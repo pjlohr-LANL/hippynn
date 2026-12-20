@@ -1,7 +1,9 @@
-"""Check triton dispatch and tile selection without launching a GPU kernel."""
+"""Check Triton premix dispatch, tile selection and wide-table derivatives."""
 
 import pytest
 import torch
+
+from conftest import requires_cuda
 
 
 @pytest.fixture
@@ -78,6 +80,59 @@ def test_row_dot_widths(premix, monkeypatch):
     assert premix._row_blocks(5, 3, True, True) == (8, 4)
     assert premix._supported(4, 257)
     assert premix._supported(257, 4)
+
+
+def test_tiled_mixmsg_dispatch(premix, monkeypatch):
+    """Only opt-in, supported float32 tables should use two launches."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def record(sense, table, rows):
+        widths.append(table.shape[2])
+        return sense.new_empty((len(rows), table.shape[2]))
+
+    widths = []
+    monkeypatch.setattr(premix, "_mixmsg_tile", record)
+    monkeypatch.setattr(premix.indexmul_operations, "mixmsg", lambda *_: None)
+    with FakeTensorMode():
+        sense = torch.empty(7, 20, device="cuda")
+        table = torch.empty(5, 20, 145, device="cuda")
+        wider = torch.empty(5, 20, 257, device="cuda")
+        rows = torch.empty(7, dtype=torch.int32, device="cuda")
+        assert premix.mixmsg(sense, table, rows) is None
+        assert premix.tiled_mixmsg(sense, wider, rows) is None
+        assert premix.tiled_mixmsg(sense.double(), table.double(), rows) is None
+        assert premix.tiled_mixmsg(sense, table, rows).shape == (7, 145)
+        assert widths == [128, 17]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+def test_wide_mixmsg_derivatives(device, monkeypatch):
+    """Exercise the same split on CPU and, when available, the registered grouped GPU kernel."""
+    from hippynn.custom_kernels import indexmul_operations
+    from hippynn.custom_kernels.registry import PremixKernels
+
+    gen = torch.Generator().manual_seed(0)
+    rows = torch.arange(67) % 4  # repeated indices and an empty atom
+    data = [torch.randint(-1, 2, shape, generator=gen) for shape in ((67, 20), (5, 145, 20), (67, 145))]
+
+    def derivatives(fn, device):
+        x, table, weights = (t.to(device, torch.float32).requires_grad_() for t in data)
+        result = fn(x, table.transpose(1, 2), rows.to(device))
+        grads = torch.autograd.grad(result, (x, table), weights, create_graph=True)
+        second = torch.autograd.grad(sum(g.square().sum() for g in grads), (x, table, weights))
+        return [t.cpu() for t in (result, *grads, *second)]
+
+    def reference(x, table, rows):
+        return torch.einsum("pk,pka->pa", x, table[rows])
+
+    if device == "cpu":
+        def tiled(x, table, rows):
+            return indexmul_operations._mixmsg_by_feature(x, table, rows, width=128, kernel=reference)
+    else:
+        pytest.importorskip("triton")
+        monkeypatch.setattr(indexmul_operations, "mixmsg", lambda *_: pytest.fail("Unexpected indexmul fallback"))
+        tiled = PremixKernels.get_implementation("triton_tiled").mixmsg
+    torch.testing.assert_close(derivatives(tiled, device), derivatives(reference, "cpu"), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("level", ["off", "fast", "moderate", "full"])

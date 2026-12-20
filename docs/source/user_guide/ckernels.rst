@@ -419,6 +419,13 @@ dimension up to a power of two. On NVIDIA GPUs we also allow for a minimum reduc
 the forward and backward passes. Larger tables and other floating point types use indexmul, as if you
 had set ``USE_PREMIX_KERNELS`` to ``"pytorch"``.
 
+To try grouped ``mixmsg`` on wider tables, set ``USE_PREMIX_KERNELS`` to ``"triton_tiled"``.
+When a single table exceeds the limit, this option can split 129 to 256 output features
+into two tiles of at most 128 columns each. Both tiles must fit the same limit.
+For example, a 20 by 145 table splits into 128 and 17 columns. The extra launch and
+copies have a cost, so measure both settings on your workload. This option leaves
+``angsum`` unchanged.
+
 Both implementations require one int32 or int64 index per pair on the same device as the floating point
 operands. The operands must have the same dtype. Callers must supply in-range atom indices. Checking the
 values of the indices during each call would require synchronizing with the GPU.
