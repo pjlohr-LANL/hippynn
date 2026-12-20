@@ -19,22 +19,35 @@ for directory in (HANDOFF, TOOLS, TRAIN):
     sys.path.insert(0, str(directory))
 PAIRS = ('12', '13', '23')
 
+# The premix family is independent of both the global backend and the
+# interaction order. With Triton, "pytorch" here still uses Triton indexmul.
+PROFILE_VARIANTS = (
+    ('False', 'postmix', 'pytorch'),
+    ('False', 'premix', 'pytorch'),
+    ('triton', 'postmix', 'triton'),
+    ('triton', 'premix', 'pytorch'),
+    ('triton', 'premix', 'triton'),
+    ('triton', 'premix', 'triton_tiled'),
+    ('triton', 'heuristic', 'triton_tiled'),
+)
 
-def kernel_env(backend, schedule='postmix'):
+
+def kernel_env(backend, schedule='postmix', premix_kernels='auto'):
     env=dict(os.environ,HIPPYNN_USE_CUSTOM_KERNELS=backend,
              HIPPYNN_INTERACTION_SCHEDULE=schedule,HIPPYNN_TRITON_AUTOTUNE='fast')
     accelerated=backend not in ('False','pytorch')
     for family in ('ENV','TENSOR_ENV','INDEXMUL','POLYNOMIAL'):
         env[f'HIPPYNN_USE_{family}_KERNELS']='auto' if accelerated else ('pytorch_raw' if family=='ENV' else 'pytorch')
+    env['HIPPYNN_USE_PREMIX_KERNELS'] = premix_kernels if accelerated else 'pytorch'
     return env
 
 
 def kernel_selection(hippynn):
     from hippynn.custom_kernels.registry import (MessagePassingKernels, TensorMessagePassingKernels,
-                                                 IndexMulKernels, PolynomialKernels)
+                                                 IndexMulKernels, PolynomialKernels, PremixKernels)
     backend=hippynn.custom_kernels.CUSTOM_KERNELS_ACTIVE
     result={}
-    for family in (MessagePassingKernels,TensorMessagePassingKernels,IndexMulKernels,PolynomialKernels):
+    for family in (MessagePassingKernels,TensorMessagePassingKernels,IndexMulKernels,PolynomialKernels,PremixKernels):
         selected=family.select_implementation(backend)
         result[family.setting]=[name for name in family.get_available_implementations()
                                if family.get_implementation(name) is selected]
@@ -242,7 +255,7 @@ def config(a, stage, batch, epochs):
         train_energies=str(stage=='A').lower(),train_forces=str(stage=='A').lower(),
         train_tdipoles='false',train_scaled_nacrs=str(stage=='B').lower(),
         include_ground_state='true',force_sign=-1,energy_weight=1.,force_weight=1.,
-        stopping_key='Loss', seed=42, batch_size=batch, eval_batch_size=batch,
+        stopping_key='Loss', seed=42, batch_size=batch, eval_batch_size=batch, allow_tf32='false',
         max_batch_size=batch,max_epochs=epochs,plot_frequency=1000,
         data_dir=a.run/('pool' if stage=='A' else 'genA_pool'),
         output_dir=a.run/stage/'model')
@@ -257,8 +270,19 @@ def config(a, stage, batch, epochs):
     return path
 
 
+def source_commit():
+    return subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+
+
+def read_profile(run, stage):
+    profile=json.loads((run/f'profile_{stage}.json').read_text())
+    if profile.get('source_commit') != source_commit() or 'premix_kernels' not in profile:
+        raise ValueError(f'Reprofile stage {stage} with the current checkout before continuing')
+    return profile
+
+
 def train(a):
-    profile=json.loads((a.run/f'profile_{a.stage}.json').read_text())
+    profile=read_profile(a.run, a.stage)
     batch=profile['batch']
     modeldir=a.run/a.stage/'model'
     if modeldir.exists() and not a.resume: raise FileExistsError(f'{modeldir}: use --resume or a fresh run')
@@ -267,7 +291,7 @@ def train(a):
         with cfg.open('a') as f: f.write('restart = true\n')
     command=[sys.executable,str(TOOLS/'run_train_rndsplit.py'),'--config_file',str(cfg),
         '--trainer-dir',str(TRAIN),'--tools-dir',str(TOOLS),'--reuse-masks-from',str(a.run/'split')]
-    env=kernel_env(profile['backend'],profile['schedule'])
+    env=kernel_env(profile['backend'],profile['schedule'],profile['premix_kernels'])
     if a.stage=='B':
         stamp=json.loads((a.run/'genA_pool/genA_source.json').read_text())
         if stamp['best_model_sha256']!=digest(a.run/'A/model/best_model.pt'):
@@ -278,16 +302,18 @@ def train(a):
 
 def gena(a):
     if (a.run/'genA_pool').exists(): raise FileExistsError('genA_pool already exists; use a fresh run')
+    read_profile(a.run, 'A')
     records=json.loads((a.run/'profile_A_cases.json').read_text())
     safe=[r for r in records if r.get('backend')=='False' and r.get('mode')=='eval'
+          and r.get('parity_passed')
           and r.get('peak_reserved',float('inf')) <= .8*r.get('total',0)]
     if not safe: raise RuntimeError('No qualified PyTorch batch for genA')
-    a.batch=min(safe,key=lambda r:r['seconds']/r['batch'])['batch']
-    env=kernel_env('False')
+    selected=min(safe,key=lambda r:r['seconds']/r['batch'])
+    env=kernel_env('False',selected['schedule'])
     env.update(MODELA_DIR=str(a.run/'A/model'),DATA_DIR=str(a.run/'pool'),
         MODELB_OUT=str(a.run/'genA_pool'),GENA_TRAIN_DIR=str(TRAIN))
     subprocess.run([sys.executable,str(ROOT/'scripts/data_generation/gen_modelA_inputs.py'),
-        '--tautomer','cpp9','--chunk',str(a.batch),'--device',a.device],env=env,check=True)
+        '--tautomer','cpp9','--chunk',str(selected['batch']),'--device',a.device],env=env,check=True)
 
 
 def load_predictor(a):
@@ -358,14 +384,18 @@ def gradient_snapshot(model):
     return result
 
 
+def parity_path(run, stage, backend, schedule, premix_kernels, batch):
+    return run / f'parity_{stage}_{backend}_{schedule}_{premix_kernels}_{batch}.pt'
+
+
 def profile_case(a):
+    os.environ.update(kernel_env(a.backend, a.schedule, a.premix_kernels))
     import torch
     import hippynn
     import unified_training as ut
     if not torch.cuda.is_available(): raise RuntimeError('GPU profiling requires CUDA')
     torch.manual_seed(42)
-    hippynn.settings.INTERACTION_SCHEDULE=a.schedule
-    hippynn.custom_kernels.set_custom_kernels(False if a.backend=='False' else a.backend)
+    hippynn.settings.WARN_LOW_DISTANCES=False
     cfgpath=config(a,a.stage,a.batch,2)
     cfg=ut.merge_and_resolve(ut.parse_cli_args(['--config_file',str(cfgpath)]),ut.parse_config_file(str(cfgpath)))
     torch.backends.cuda.matmul.allow_tf32=cfg.allow_tf32
@@ -377,7 +407,8 @@ def profile_case(a):
     nodes=ut.build_graph_nodes(cfg,net,z,r,states,pairs)
     loss,valid=ut.build_loss(cfg,nodes,net,states,pairs)
     modules,info=hippynn.experiment.assemble_for_training(loss,valid)
-    model=modules.model.cuda(); lossmod=modules.loss.cuda()
+    model=modules.model.cuda().train(a.mode == 'train')
+    lossmod=modules.loss.cuda()
     pool=Path(cfg.data_dir)
     # Include all partitions only to benchmark shapes, never to update saved checkpoints.
     inputs=[torch.as_tensor(np.array(array(pool,k)[:a.batch]),device='cuda') for k in info['inputs']]
@@ -392,20 +423,28 @@ def profile_case(a):
         torch.cuda.synchronize(); start=time.perf_counter()
         optim.zero_grad(set_to_none=True)
         predicted=model(*[x.clone() for x in inputs])
-        value=lossmod(*predicted,*targets)[0]
-        if not torch.isfinite(value): raise ValueError('Nonfinite profile loss')
         if a.mode=='train':
+            value=lossmod(*predicted,*targets)[0]
+            if not torch.isfinite(value): raise ValueError('Nonfinite profile loss')
             value.backward()
             if step==0:
                 torch.save({'outputs':{n.name:x.detach().cpu() for n,x in zip(model.nodes_to_compute,predicted)},
                     'gradients':gradient_snapshot(model)},
-                    a.run/f'parity_{a.stage}_{a.backend}_{a.schedule}_{a.batch}.pt')
+                    parity_path(a.run, a.stage, a.backend, a.schedule, a.premix_kernels, a.batch))
             optim.step()
+            del value
+        else:
+            # As in Evaluator, keep gradients for forces but release the graph
+            # after copying the predictions, before constructing another batch.
+            host_outputs = [x.detach().cpu() for x in predicted]
+        del predicted
         torch.cuda.synchronize()
         if step==1: torch.cuda.reset_peak_memory_stats()
         if step>=2: times.append(time.perf_counter()-start)
-    torch.save([x.detach().cpu() for x in predicted],a.run/'profile_output.pt')
+    if a.mode == 'eval' and not all(torch.isfinite(x).all() for x in host_outputs):
+        raise ValueError('Nonfinite evaluation outputs')
     result=dict(stage=a.stage,backend=a.backend,schedule=a.schedule,batch=a.batch,mode=a.mode,
+        premix_kernels=a.premix_kernels,allow_tf32=cfg.allow_tf32,
         seconds=float(np.median(times)),peak_allocated=torch.cuda.max_memory_allocated(),
         peak_reserved=torch.cuda.max_memory_reserved(),total=torch.cuda.get_device_properties(0).total_memory,
         gpu=torch.cuda.get_device_name(),torch=torch.__version__,cuda=torch.version.cuda,
@@ -419,26 +458,34 @@ def profile_case(a):
 def profile(a):
     records=[]; candidates=[]
     import torch
-    for backend,schedule in [('False','postmix'),('triton','postmix'),('triton','premix')]:
+    references = {}
+    n_frames = len(array(a.run/('pool' if a.stage == 'A' else 'genA_pool'), 'R'))
+    for backend,schedule,premix_kernels in PROFILE_VARIANTS:
+        is_reference = backend=='False' and schedule=='postmix'
         parity={}
         for batch in (1,2,4,8,16,32,64):
+            if batch > n_frames:
+                break
+            case = dict(backend=backend, schedule=schedule, premix_kernels=premix_kernels, batch=batch)
             pair=[]
             for mode in ('train','eval'):
-                log=a.run/f'profile_{a.stage}_{backend}_{schedule}_{batch}_{mode}.log'
+                log=a.run/f'profile_{a.stage}_{backend}_{schedule}_{premix_kernels}_{batch}_{mode}.log'
                 cmd=[sys.executable,__file__,'profile-case','--run',str(a.run),'--stage',a.stage,
-                     '--batch',str(batch),'--backend',backend,'--schedule',schedule,'--mode',mode]
+                     '--batch',str(batch),'--backend',backend,'--schedule',schedule,'--mode',mode,
+                     '--premix-kernels',premix_kernels]
                 with log.open('w') as f:
-                    result=subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,env=kernel_env(backend,schedule))
+                    result=subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT)
                 if result.returncode:
                     text=log.read_text()
                     if 'out of memory' not in text.lower(): raise RuntimeError(f'Profile failed: {log}')
-                    records.append(dict(backend=backend,schedule=schedule,batch=batch,mode=mode,result='oom')); break
+                    records.append(dict(**case,mode=mode,result='oom')); break
                 record=json.loads((a.run/'profile_case.json').read_text()); records.append(record); pair.append(record)
-            write_json(a.run/f'profile_{a.stage}_cases.json',records)
-            ref_path=a.run/f'parity_{a.stage}_False_postmix_{batch}.pt'
-            if backend=='triton' and len(pair)==2 and ref_path.exists():
-                reference=torch.load(ref_path,weights_only=True)
-                optimized=torch.load(a.run/f'parity_{a.stage}_{backend}_{schedule}_{batch}.pt',weights_only=True)
+            path = parity_path(a.run, a.stage, **case)
+            if is_reference and pair:
+                references[batch] = path
+            if not is_reference and len(pair)==2 and batch in references:
+                reference=torch.load(references[batch],weights_only=True)
+                optimized=torch.load(path,weights_only=True)
                 try:
                     for key in ('outputs','gradients'):
                         if reference[key].keys()!=optimized[key].keys(): raise AssertionError('Mismatched graph')
@@ -447,13 +494,18 @@ def profile(a):
                     parity[batch]=True
                 except AssertionError as exc:
                     parity[batch]=False
-                    write_json(a.run/f'parity_failure_{a.stage}_{schedule}_{batch}.json',{'error':str(exc)})
-            if (backend=='False' or parity.get(batch,parity.get(1,False))) and len(pair)==2 and max(r['peak_reserved']/r['total'] for r in pair)<=.8:
-                candidates.append(dict(backend=backend,schedule=schedule,batch=batch,
+                    write_json(a.run/f'parity_failure_{a.stage}_{backend}_{schedule}_{premix_kernels}_{batch}.json',{'error':str(exc)})
+            checked_batch = batch if batch in references else 1
+            passed = is_reference or parity.get(checked_batch,False)
+            for r in pair:
+                r.update(parity_batch=checked_batch, parity_passed=passed)
+            write_json(a.run/f'profile_{a.stage}_cases.json',records)
+            if passed and len(pair)==2 and max(r['peak_reserved']/r['total'] for r in pair)<=.8:
+                candidates.append(dict(**case, parity_batch=checked_batch,
                                        seconds=sum(r['seconds'] for r in pair)/batch))
     if not candidates: raise RuntimeError('No batch fits with 20% memory headroom')
     best=min(candidates,key=lambda x:x['seconds'])
-    best['source_commit']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    best['source_commit']=source_commit()
     write_json(a.run/f'profile_{a.stage}.json',best)
 
 
@@ -466,8 +518,9 @@ def main():
     p.add_argument('--epochs',type=int,default=300)
     p.add_argument('--batch',type=int,default=1)
     p.add_argument('--device',default='cuda')
-    p.add_argument('--backend',default='triton')
-    p.add_argument('--schedule',choices=['postmix','premix'],default='postmix')
+    p.add_argument('--backend',choices=['False','triton'],default='triton')
+    p.add_argument('--schedule',choices=['postmix','premix','heuristic'],default='postmix')
+    p.add_argument('--premix-kernels',choices=['auto','pytorch','triton','triton_tiled'],default='auto')
     p.add_argument('--mode',choices=['train','eval'],default='train')
     p.add_argument('--resume',action='store_true')
     a=p.parse_args(); a.run=a.run.resolve(); a.run.mkdir(parents=True,exist_ok=True)

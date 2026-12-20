@@ -1,9 +1,12 @@
 """Run with python -m unittest discover -s examples/ml_namd/examples/cpp9."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import numpy as np
 import h5py
 
@@ -26,10 +29,58 @@ class WorkflowTests(unittest.TestCase):
         reference=w.kernel_env('False')
         self.assertEqual(reference['HIPPYNN_USE_ENV_KERNELS'],'pytorch_raw')
         self.assertEqual(reference['HIPPYNN_USE_POLYNOMIAL_KERNELS'],'pytorch')
+        self.assertEqual(reference['HIPPYNN_USE_PREMIX_KERNELS'],'pytorch')
+        tiled=w.kernel_env('triton','premix','triton_tiled')
+        self.assertEqual(tiled['HIPPYNN_USE_PREMIX_KERNELS'],'triton_tiled')
         optimized=w.kernel_env('triton','premix')
         self.assertEqual(optimized['HIPPYNN_INTERACTION_SCHEDULE'],'premix')
         self.assertEqual(optimized['HIPPYNN_USE_POLYNOMIAL_KERNELS'],'auto')
         self.assertEqual(optimized['HIPPYNN_USE_INDEXMUL_KERNELS'],'auto')
+
+    def test_profile_selects_and_replays_qualified_variant(self):
+        """A bad gradient and excessive memory each disqualify a faster timing."""
+        import torch
+
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            (run/'pool').mkdir()
+            np.save(run/'pool/acn_R.npy', np.zeros((40, 90, 3)))
+            args = SimpleNamespace(run=run, stage='A', epochs=1, resume=False, device='cuda')
+
+            def profile_case(cmd, **kwargs):
+                options = dict(zip(cmd[3::2], cmd[4::2], strict=True))
+                batch = int(options['--batch'])
+                backend, schedule, kernels = (options[k] for k in ('--backend', '--schedule', '--premix-kernels'))
+                tiled = kernels == 'triton_tiled'
+                bad = tiled and schedule == 'premix'
+                mode = options['--mode']
+                if mode == 'train':
+                    snapshot = {'outputs': {'e': torch.ones(1)}, 'gradients': {'w': torch.tensor(float(bad))}}
+                    torch.save(snapshot, w.parity_path(run, 'A', backend, schedule, kernels, batch))
+                w.write_json(run/'profile_case.json', dict(
+                    mode=mode, batch=batch, backend=backend, schedule=schedule, premix_kernels=kernels,
+                    peak_reserved=81 if batch > 16 and mode == 'eval' else 80, total=100,
+                    seconds=0.01 if bad else (1.0 if tiled else (2.0 if schedule=='premix' else 3.0))))
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(w, 'source_commit', return_value='tested'):
+                with patch.object(w.subprocess, 'run', side_effect=profile_case):
+                    w.profile(args)
+                result = json.loads((run/'profile_A.json').read_text())
+                self.assertEqual(result['batch'], 16)
+                self.assertTrue((run/'parity_failure_A_triton_premix_triton_tiled_1.json').exists())
+                self.assertFalse(list(run.glob('profile_*_64_train.log')))
+                with patch.object(w.subprocess, 'run') as generate:
+                    w.gena(args)
+                self.assertEqual(generate.call_args.kwargs['env']['HIPPYNN_INTERACTION_SCHEDULE'], 'premix')
+                with patch.object(w.subprocess, 'run') as train:
+                    w.train(args)
+                env = train.call_args.kwargs['env']
+                self.assertEqual(env['HIPPYNN_USE_PREMIX_KERNELS'], 'triton_tiled')
+                self.assertEqual(env['HIPPYNN_INTERACTION_SCHEDULE'], 'heuristic')
+            with patch.object(w, 'source_commit', return_value='newer'):
+                with self.assertRaisesRegex(ValueError, 'Reprofile'):
+                    w.train(args)
 
     def test_phase_scores(self):
         truth=np.arange(24).reshape(2,12)
@@ -46,7 +97,6 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'missing virtual source'): w.validate_sources(f)
 
     def test_converter_scaling_and_offset(self):
-        from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as d:
             d=Path(d); (d/'source/h5store').mkdir(parents=True)
             rng=np.random.default_rng(2); n=200
@@ -83,7 +133,6 @@ class WorkflowTests(unittest.TestCase):
             np.testing.assert_allclose(w.array(d/'run/pool','dENACR13'),.8)
             np.testing.assert_allclose(w.array(d/'run/pool','sE0'),energies[:,0])
             self.assertEqual(w.array(d/'run/pool','Z').shape,(n,90))
-            import json
             self.assertAlmostEqual(json.loads((d/'run/dataset.json').read_text())['energy_offset'],-56537.)
 
     @unittest.skipUnless(sys.version_info >= (3,14), 'Current HIPPYNN requires Python 3.14')
@@ -93,6 +142,10 @@ class WorkflowTests(unittest.TestCase):
         import unified_training as ut
         torch.set_num_threads(1)
         torch.manual_seed(42)
+        def schedule(name):
+            hippynn.settings.INTERACTION_SCHEDULE=name
+            hippynn.custom_kernels.clear_caches()
+        self.addCleanup(schedule,hippynn.settings.INTERACTION_SCHEDULE)
         for stage in ('A','B'):
             cfg=ut.TrainingConfig(n_atoms=90,possible_species=[0,1,6],n_features=4,
                 n_sensitivities=4,n_interaction_layers=1,n_atom_layers=1,
@@ -116,6 +169,7 @@ class WorkflowTests(unittest.TestCase):
                 data['GDV'+pair]=torch.rand(2,270)
                 data['GAP'+pair]=torch.ones(2,1)
                 data['dENACR'+pair]=torch.rand(2,270)
+            schedule('postmix')
             output=modules.model(*[data[k] for k in info['inputs']])
             value=modules.loss(*output,*[data[k] for k in info['targets']])[0]
             self.assertTrue(torch.isfinite(value))
@@ -123,18 +177,14 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(any(p.grad is not None for p in modules.model.parameters()))
             reference=w.gradient_snapshot(modules.model)
             self.assertTrue(reference)
-            old_schedule=hippynn.settings.INTERACTION_SCHEDULE
-            try:
-                hippynn.settings.INTERACTION_SCHEDULE='premix'
-                modules.model.zero_grad(set_to_none=True)
-                mixed=modules.model(*[data[k] for k in info['inputs']])
-                torch.testing.assert_close(mixed,output,atol=1e-4,rtol=1e-4)
-                mixed_loss=modules.loss(*mixed,*[data[k] for k in info['targets']])[0]
-                mixed_loss.backward()
-                torch.testing.assert_close(w.gradient_snapshot(modules.model),reference,atol=1e-4,rtol=1e-4)
-                self.assertTrue(all(w.kernel_selection(hippynn).values()))
-            finally:
-                hippynn.settings.INTERACTION_SCHEDULE=old_schedule
+            schedule('premix')
+            modules.model.zero_grad(set_to_none=True)
+            mixed=modules.model(*[data[k] for k in info['inputs']])
+            torch.testing.assert_close(mixed,output,atol=1e-4,rtol=1e-4)
+            mixed_loss=modules.loss(*mixed,*[data[k] for k in info['targets']])[0]
+            mixed_loss.backward()
+            torch.testing.assert_close(w.gradient_snapshot(modules.model),reference,atol=1e-4,rtol=1e-4)
+            self.assertTrue(all(w.kernel_selection(hippynn).values()))
 
     def test_gdv_generalizes_preserves_legacy(self):
         # The helper depends only on NumPy, so isolate it from optional model imports.

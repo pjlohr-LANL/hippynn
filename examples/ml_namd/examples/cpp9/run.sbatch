@@ -35,7 +35,10 @@ else
 fi
 HIPPYNN_USE_CUSTOM_KERNELS=False HIPPYNN_USE_ENV_KERNELS=pytorch_raw "$PY" -m unittest discover -s examples/ml_namd/examples/cpp9 -v > "$RUN/workflow-tests.log" 2>&1
 export HIPPYNN_USE_CUSTOM_KERNELS=triton
-"$PY" -m pytest -q tests/test_kernels_tensor_envsum.py tests/test_kernels_polynomials.py tests/test_kernels_envsum.py tests/test_kernels_indexmul.py -m "not slow" > "$RUN/kernel-tests.log" 2>&1
+"$PY" -m pytest -q tests/test_kernels_tensor_envsum.py tests/test_kernels_polynomials.py \
+    tests/test_kernels_envsum.py tests/test_kernels_indexmul.py tests/test_premix_triton.py \
+    tests/test_bond_contraction.py tests/test_excited_forces.py tests/test_multistate_nacr.py \
+    tests/test_ml_namd_head.py tests/test_ml_namd_tensor.py -m "not slow" > "$RUN/kernel-tests.log" 2>&1
 "$PY" -m pytest -q tests/test_kernels_envsum.py -m slow -k "triton and True" >> "$RUN/kernel-tests.log" 2>&1
 "$PY" -c 'import importlib.metadata as m,sys,json,torch; print(json.dumps(dict(python=sys.version,torch=torch.__version__,cuda=torch.version.cuda,packages={d.metadata["Name"]:d.version for d in m.distributions()}),indent=2))' > "$RUN/environment.json"
 git rev-parse HEAD > "$RUN/source-commit.txt"

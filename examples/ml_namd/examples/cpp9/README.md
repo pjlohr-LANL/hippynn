@@ -1,9 +1,9 @@
 # CPP9 V4: multistate energies/forces and scaled couplings
 
-This workflow combines LANL development (including `9349b20`, PR #217)
-with PR #214 (`6f22d17176ffa863e2eb72fb1a1c73ed321eabe2`). It retains development's
-Triton indexmul, tensor-message-passing, and generated polynomial-invariant kernels. The original
-`ml_namd` branch is preserved.
+This workflow combines the [ML-NAMD example](https://github.com/lanl/hippynn/pull/214)
+with the [excited-state optimizations](../../docs/excited_state_performance.md)
+and [grouped Triton kernels](https://github.com/pjlohr-LANL/hippynn/pull/2).
+The example benchmarks use 15 atoms. Profile the 90-atom models below to measure CPP9 performance.
 
 Model A learns S0–S3 energies and forces. Frozen A predictions supply GAP/GDV inputs
 to Model B's v3 hybrid head for pairs 12, 13, and 23. B learns reference scaled
@@ -65,20 +65,39 @@ preserves production split assignments, and runs two epochs per model. Productio
 uses the full prepared pool, at most 300 epochs, patience 50, HIP-HOP145, and the PR's
 baseline learning rate, cutoffs, regularization, and phase-insensitive coupling loss.
 
-Jobs first run the CPP unit tests and upstream kernel tests, then profile batches 1,2,4,8,16,32,64 in fresh
-processes for raw PyTorch/postmix and Triton with both postmix and premix.
-Triton uses the recommended `triton_indexmul` tensor and `triton_codegen` polynomial
-implementations when available; selected implementations are recorded per family.
-The profiler chooses the interaction order using training and evaluation timing,
-rather than upstream auto-scheduling, which times only the forward pass. Profiling uses real model/loss/optimizer steps and
-force-bearing evaluation. Forward outputs and parameter gradients are compared
-before selecting Triton (float32 atol/rtol 1e-4). The fastest safe batch is chosen
-with at least 20% reserved-memory headroom for both train/eval. The chosen
-schedule is passed explicitly to training. A 5x speedup is a workload-dependent
-possibility, not an established CPP9 measurement. Larger optimized
-batches without a fitting reference counterpart require successful batch-1 parity.
-Evaluation and scheduler maximum batch sizes are explicitly capped. genA uses a
-qualified reference-backend batch because that script runs without custom kernels.
+### How the profiler chooses kernels
+
+After the workflow and kernel tests, each model runs in fresh processes at
+batch sizes 1, 2, 4, 8, 16, 32 and 64 up to the pool size. The reference uses
+raw PyTorch with postmix. The profiler also tries PyTorch with premix.
+The Triton candidates cover postmix and three versions of premix.
+
+| Premix setting | How the 20 × 145 interaction computes `mixmsg` |
+| --- | --- |
+| `pytorch` | Uses the active Triton `indexmul` through the PyTorch wrapper. |
+| `triton` | Falls back to `indexmul` because 32 × 256 padded entries exceed the limit of 4,096. |
+| `triton_tiled` | Computes 128 and 17 feature columns separately and joins the results. |
+
+The last two settings also enable grouped `angsum` where supported. A final
+candidate uses `triton_tiled` with the per-layer `heuristic` schedule, so the
+one-hot input layer can use postmix while the second layer uses premix.
+Tiling leaves the global HIPPYNN defaults unchanged.
+
+The profiler measures optimizer steps and evaluation separately with TF32
+disabled. It checks model outputs and parameter gradients against PyTorch
+with FP32 absolute and relative tolerances of 1e-4. When a reference batch
+runs out of memory, an optimized batch must pass the batch-one check for
+that same schedule and kernel implementation. The profiler minimizes the
+sum of training and evaluation time per geometry subject to 20% reserved
+memory headroom in both modes. Training reuses the winning batch size,
+interaction order and premix implementation. Reprofile before training if
+the source commit changes.
+
+Frozen Model A generates the inputs for Model B using the PyTorch schedule
+and batch with the fastest qualified evaluation time per geometry.
+For standard negative energy gradients, it computes only the S1–S3
+first derivatives and releases the graph. Other force definitions use the
+saved nodes. Final evaluation still reports forces for all four states.
 
 Each profile has logs and JSON memory/timing measurements. Non-OOM errors stop the
 workflow for inspection. Model B training and final evaluation verify that the
