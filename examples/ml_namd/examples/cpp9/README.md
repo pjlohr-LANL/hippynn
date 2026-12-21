@@ -1,196 +1,108 @@
-# CPP9 V4: multistate energies/forces and scaled couplings
+# CPP9 V4 HIP-HOP width comparison
 
-This workflow combines the [ML-NAMD example](https://github.com/lanl/hippynn/pull/214)
-with the [excited-state optimizations](../../docs/excited_state_performance.md)
-and [grouped Triton kernels](https://github.com/pjlohr-LANL/hippynn/pull/2).
-The earlier AcAc benchmarks use 15 atoms. Profile the 90-atom models below to measure CPP9 performance.
+This branch pairs the [training example](https://github.com/pjlohr-LANL/hippynn/tree/25ca585/examples/ml_namd)
+with [interaction scheduling and selected derivatives](https://github.com/pjlohr-LANL/hippynn/tree/76f9044).
+It uses the same HIPPYNN library as `integration/premix-selected-derivatives`.
+The grouped and tiled kernels from fork PR #2 and the species optimization from #4
+are separate experiments.
 
-Model A learns S0–S3 energies and forces. Frozen A predictions supply GAP/GDV inputs
-to Model B's v3 hybrid head for pairs 12, 13, and 23. B learns reference scaled
-couplings `(E_j-E_i)*NACR_ij`, in eV/angstrom. Energy offsets are inferred and checked
-against `absolute_state_energies`; already shifted `E0`–`E3` labels are not shifted again.
-C54H36 atom order is preserved throughout. This milestone trains/evaluates models;
-it does not run dynamics or establish production dynamics accuracy.
+Use the same reference labels at every width. The network that sampled the
+geometries can have a different width. Each fit starts from new weights.
+`FEATURES` sets the width of both HIP-HOP models (default 145). The two interaction
+layers, 20 sensitivities, cutoffs, loss weights and seed stay fixed.
 
-## Start an A100 benchmark on Chicoma
+* Model A trains on S0–S3 energies and forces, including gradients through the forces.
+* After training, frozen A supplies gaps and force differences for pairs 12, 13 and 23.
+  This step needs only first derivatives of S1–S3 for the standard force definition.
+* Model B uses the gap-gated v3 head and learns reference scaled couplings
+  `(E_j - E_i) * NACR_ij` in eV/angstrom. Its inputs come from the matching frozen A.
 
-Use a separate checkout and environment so an existing training checkout can
-keep running. The default job on this branch benchmarks **Model A only**.
-It reads the prepared CPP9 pool, measures disposable optimizer steps and
-evaluation, then exits without launching training or updating checkpoints.
-Both models keep 145 features, 20 sensitivities and 90 atoms.
+## Prepare once
+
+Use a separate checkout and virtual environment. Setup requires `uv`, Python 3.14+
+and package index access. The GPU jobs require CUDA, PyTorch 2.15+ and Triton.
+Set `PYTHON314` to select a Python executable. Adjust Slurm account, partition
+and GPU options for your site. The example requests one 80 GB GPU.
 
 ```bash
-git clone --branch feature/excited-state-kernels --single-branch \
-  https://github.com/pjlohr-LANL/hippynn.git "$HOME/hippynn-cpp9-kernels"
-cd "$HOME/hippynn-cpp9-kernels"
-export REPO="$PWD" VENV="$HOME/.venvs/cpp9-kernels"
+git clone --branch integration/cpp9-widths --single-branch https://github.com/pjlohr-LANL/hippynn.git hippynn-widths
+cd hippynn-widths
+export REPO="$PWD" VENV="$HOME/.venvs/hippynn-widths"
 export PY="$VENV/bin/python"
-export RUN="$HOME/projects/cpp/training/cpp9-v4-namd"
 CPP9=examples/ml_namd/examples/cpp9
 bash "$CPP9/setup_env.sh"
-
-# Model A needs $RUN/pool. If absent, follow the preparation instructions below.
-MODE=benchmark STAGE=A sbatch "$CPP9/run.sbatch"
-
-# Model B needs $RUN/genA_pool from a completed frozen Model A calculation.
-MODE=benchmark STAGE=B sbatch "$CPP9/run.sbatch"
+export RUN=/absolute/path/to/prepared-data
 ```
 
-Submit either stage independently. Model B reads the prepared gaps and force
-differences from `genA_pool`. If only raw labels are available, start with
-Model A. The smoke workflow below creates its own frozen inputs after fitting A.
-To benchmark those inputs, point `RUN` at the smoke directory.
-
-The benchmark defaults to batches 1, 16 and 64. To change them, use for example
-`BATCHES="1 8 16 32 64" STAGE=A sbatch "$CPP9/run.sbatch"`.
-Only sizes that fit the input pool are measured. Each job creates a fresh
-directory under `$RUN-benchmarks` or the specified `BENCH_DIR`. Its path appears
-in `slurm-<jobid>.log` in the submission directory. Inside, look for
-
-* `profile_A.csv` or `profile_B.csv` for train and evaluation throughput,
-  allocated and reserved GiB, memory failures and numerical checks
-* `profile_A.json` or `profile_B.json` for the selected configuration, device,
-  software versions, selected kernel families and source commit
-* `profile_*_cases.json`, per-case logs and first-step tensor snapshots for diagnosis
-
-Compare training throughput and memory headroom separately. The combined score
-weights one train and one evaluation pass equally. Actual epoch time depends on
-the validation fraction. Rerun the profile on the intended device. A faster
-kernel on an MI250X may have different performance on an A100.
-
-## Environment
-
-The setup script uses `uv`, Python >=3.14 and torch >=2.15. It installs this
-checkout in editable mode. Give it a dedicated virtual environment to keep the
-existing AcAc and ALF installations intact.
+Keep `RUN` outside Git. Reuse a prepared directory containing `pool/`, `split/`,
+`frames.json` and `dataset.json`. To prepare a fresh directory from accepted HDF5
+labels, set `DATA` to the parent of `h5store/`. Preserve the hidden `.alf-label-parts`
+backing files and run this command once on CPU.
 
 ```bash
-bash examples/ml_namd/examples/cpp9/setup_env.sh
+"$PY" "$CPP9/workflow.py" prepare --data "$DATA" --run "$RUN"
 ```
 
-Defaults use Chicoma's Python 3.14 and `$HOME/.venvs/cpp9-kernels`. Override
-`PYTHON314` and `VENV` when needed. Package index access is required. A created venv
-without a successful install is not ready for training. The script records installed
-versions. On GPU nodes the job preflight additionally requires usable CUDA.
+The converter expects 90 atoms (C54H36) in consistent order, checks energy offsets
+against `absolute_state_energies` and keeps the existing energy shift. The seed-42
+split is approximately 80/10/10. It groups translated duplicates rounded to
+1e-6 angstrom and stratifies by the S1–S2 gap. Related geometries may remain
+correlated across partitions. Keep the prepared source unchanged during comparisons.
 
-## Prepare accepted labels (CPU)
+## Profile Model A first
 
 ```bash
-"$PY" examples/ml_namd/examples/cpp9/workflow.py prepare \
-  --data "$HOME/projects/cpp/datasets/cpp9-production-v4-topk" \
-  --run "$RUN"
+for width in 45 96 145; do
+    MODE=benchmark STAGE=A FEATURES="$width" BATCHES="1 4 8 16 32" sbatch "$CPP9/run.sbatch"
+done
 ```
 
-This can use the site's NumPy/h5py interpreter without the training environment.
-The converter checks every virtual backing dependency before reading; preserve the
-source's hidden `.alf-label-parts`. It writes standalone arrays, source shard hashes,
-frame IDs, energy/species metadata, and seed-42 split masks outside Git.
-It rejects missing sources, nonfinite labels, inconsistent offsets, IDs, species, or
-pair order. Rerunning requires a fresh output pool rather than overwriting one.
+Each job samples the same training rows, measures disposable optimizer steps and
+evaluation, and writes to a fresh directory under `$RUN-benchmarks`. The Slurm log
+gives the path. Compare `profile_A.csv` at a common batch size and at each width's
+best feasible batch. Record training frames/s, evaluation frames/s and peak reserved
+GiB. Use `result=ok` rows. `profile_A.json` identifies the winner, GPU and software.
 
-The approximately 80/10/10 split stratifies duplicate groups by reference S1–S2 gap.
-Translation-equivalent coordinates rounded to 1e-6 angstrom stay together. Both models
-reuse these masks. This is an in-distribution split, not an independent trajectory or
-global configurational-coverage benchmark; related acquired structures can remain
-correlated. There is no additional label filtering or mixing with other campaigns.
+The profiler tests PyTorch postmix and premix and Triton with auto, postmix and
+premix. It compares first-step predictions and parameter gradients to PyTorch
+postmix with TF32 disabled and FP32 absolute and relative tolerances of 1e-4.
+A chunked reference can check a larger batch after an out-of-memory error. It
+is excluded from timing selection. The winner minimizes train plus evaluation
+seconds per geometry with at least 20% reserved memory headroom in each mode.
+Estimate epoch time from the actual training and validation counts and their
+respective rates. Confirm it with a timed epoch before projecting a full fit.
 
-## GPU qualification, smoke, and production
+## Fit and evaluate
 
-To fit models, use a fresh prepared run directory and explicitly select
-`smoke` or `production`. These modes profile their own inputs and write
-checkpoints. The separate benchmark directories above are never used for restart.
+Start with a short smoke job. To control batch size across widths, set `BATCHES`
+to a single size that passed profiling. Both stages profile again on their inputs.
 
 ```bash
-MODE=smoke sbatch examples/ml_namd/examples/cpp9/run.sbatch
-# Only after the smoke job writes evaluation.json
-MODE=production sbatch examples/ml_namd/examples/cpp9/run.sbatch
+MODE=smoke FEATURES=145 BATCHES=4 sbatch "$CPP9/run.sbatch"
 ```
 
-The job requests one 80 GB GPU on `gpu80` with account `s17_cint_g`, eight CPU threads and 16 hours.
-Submit from the repository root or export `REPO`. Set `PY` and an absolute `RUN`
-when using other locations. The smoke run uses a separate `$RUN-smoke` directory with up to 1000 rows,
-preserves production split assignments, and runs two epochs per model. Production
-uses the full prepared pool, at most 300 epochs, patience 50, HIP-HOP145, and the PR's
-baseline learning rate, cutoffs, regularization, and phase-insensitive coupling loss.
-
-### How the profiler chooses kernels
-
-In smoke and production mode, after the workflow and kernel tests, each model runs in fresh processes at
-batch sizes 1, 2, 4, 8, 16, 32 and 64 up to the pool size. The reference uses
-raw PyTorch with postmix. The profiler also tries PyTorch with premix.
-The Triton candidates cover postmix and three versions of premix.
-
-| Premix setting | How the 20 × 145 interaction computes `mixmsg` |
-| --- | --- |
-| `pytorch` | Uses the active Triton `indexmul` through the PyTorch wrapper. |
-| `triton` | Falls back to `indexmul` because 32 × 256 padded entries exceed the limit of 4,096. |
-| `triton_tiled` | Computes 128 and 17 feature columns separately and joins the results. |
-
-The last two settings also enable grouped `angsum` where supported. A final
-pair of candidates tests both `triton` and `triton_tiled` with the per-layer `heuristic` schedule, so the
-one-hot input layer can use postmix while the second layer uses premix.
-Tiling leaves the global HIPPYNN defaults unchanged.
-
-The profiler measures optimizer steps and evaluation separately with TF32
-disabled. It checks model outputs and parameter gradients against PyTorch
-with FP32 absolute and relative tolerances of 1e-4. This comparison uses
-first-step training predictions and gradients. Evaluation checks finiteness.
-If PyTorch postmix runs out of memory, the reference processes smaller groups,
-computes one loss on the full batch and recomputes each group's graph to
-accumulate gradients. `reference_chunk` gives the group size. Split references
-are excluded from timing selection. Without a matching full-batch reference,
-the candidate is marked `no_reference` and cannot win. The profiler minimizes the
-sum of training and evaluation time per geometry subject to 20% reserved
-memory headroom in both modes. Training reuses the winning batch size,
-interaction order and premix implementation. Reprofile before training if
-the commit, GPU model, device memory, PyTorch, CUDA, ROCm or Triton version
-changes. Use the individual `profile` command below in the affected run directory.
-
-Frozen Model A generates the inputs for Model B using the PyTorch schedule
-and batch with the fastest qualified evaluation time per geometry.
-For standard negative energy gradients, it computes only the S1–S3
-first derivatives and releases the graph. Other force definitions use the
-saved nodes. Final evaluation still reports forces for all four states.
-
-Each profile has logs and JSON memory/timing measurements. Non-OOM errors stop the
-workflow for inspection. Model B training and final evaluation verify that the
-frozen Model A hash matches genA provenance. No optimizer updates from profiling
-are reused by training, and no model selection uses test errors.
-
-Resubmit the same command after an allocation expires. Completed stages are skipped;
-incomplete training resumes from its best saved checkpoint, including optimizer state
-(best-checkpoint restart, not exact last-step continuation). A partially written genA
-directory must be inspected and moved aside before regenerating, to avoid silently
-reusing mixed inputs. Profile restarts repeat an unfinished profile.
-
-## Outputs and individual commands
-
-Each run contains `A/model`, `B/model`, `genA_pool`, `profile_A*.json`,
-`profile_B*.json`, configurations, environment/source records, `test_predictions.npz`,
-and `evaluation.json`. Reports include per-state energy/force errors, gap errors,
-phase-insensitive coupling and magnitude errors, and coupling errors by gap range.
-The final evaluation reloads checkpoints in a fresh process and uses float64,
-reference-backend inference with a conservative batch of one.
-
-Use the isolated interpreter on an allocated GPU for individual stages.
-These commands write into `$RUN` directly. Use the benchmark job above when
-profiling an existing training run without changing its files.
+Smoke uses up to 1,000 frames with the original partition assignments and runs
+two epochs per model in `$RUN-w145-smoke`. Check `evaluation.json` and both profiles.
+To time B independently after smoke, use the matching frozen inputs.
 
 ```bash
-export PYTHONHASHSEED=42
-"$PY" examples/ml_namd/examples/cpp9/workflow.py profile --run "$RUN" --stage A
-"$PY" examples/ml_namd/examples/cpp9/workflow.py train --run "$RUN" --stage A
-"$PY" examples/ml_namd/examples/cpp9/workflow.py gena --run "$RUN"
-"$PY" examples/ml_namd/examples/cpp9/workflow.py profile --run "$RUN" --stage B
-"$PY" examples/ml_namd/examples/cpp9/workflow.py train --run "$RUN" --stage B
-"$PY" examples/ml_namd/examples/cpp9/workflow.py evaluate --run "$RUN"
+RUN="$RUN-w145-smoke" MODE=benchmark STAGE=B FEATURES=145 sbatch "$CPP9/run.sbatch"
 ```
 
-Pass `--resume` to `train` only when continuing an existing checkpoint. The
-CPU converter and numerical helper tests can also run without CUDA.
+After a successful smoke run for the chosen width, submit the full fit separately.
 
 ```bash
-HIPPYNN_USE_CUSTOM_KERNELS=False HIPPYNN_USE_ENV_KERNELS=pytorch_raw \
-  "$PY" -m unittest discover -s examples/ml_namd/examples/cpp9 -v
+MODE=production FEATURES=145 BATCHES=4 sbatch "$CPP9/run.sbatch"
 ```
+
+Production links the shared data and masks into `$RUN-w145`. Each width has its
+own profiles, `A/model`, `genA_pool` and `B/model`. Each model trains for up to
+300 epochs with patience 50. Resubmission resumes incomplete fits from the best
+checkpoint. Inspect a partial `genA_pool` before regenerating. For manual commands
+pass `--features` and the width-specific `--run` to `workflow.py`. Reprofile after
+changing the checkout, GPU or software stack.
+
+Choose width with validation metrics. Reserve the test results for final reporting.
+`evaluation.json` and `test_predictions.npz` cover all four states, gaps and
+phase-insensitive coupling errors by gap range. Final evaluation reloads both
+checkpoints, checks frozen A provenance and uses float64 PyTorch inference.

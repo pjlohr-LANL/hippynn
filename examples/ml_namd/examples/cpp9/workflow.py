@@ -20,36 +20,31 @@ for directory in (HANDOFF, TOOLS, TRAIN):
     sys.path.insert(0, str(directory))
 PAIRS = ('12', '13', '23')
 
-# The premix family is independent of both the global backend and the
-# interaction order. With Triton, "pytorch" here still uses Triton indexmul.
+# Compare the same HIP-HOP training objective across available schedules.
 PROFILE_VARIANTS = (
-    ('False', 'postmix', 'pytorch'),
-    ('False', 'premix', 'pytorch'),
-    ('triton', 'postmix', 'triton'),
-    ('triton', 'premix', 'pytorch'),
-    ('triton', 'premix', 'triton'),
-    ('triton', 'premix', 'triton_tiled'),
-    ('triton', 'heuristic', 'triton'),
-    ('triton', 'heuristic', 'triton_tiled'),
+    ('False', 'postmix'),
+    ('False', 'premix'),
+    ('triton', 'auto'),
+    ('triton', 'postmix'),
+    ('triton', 'premix'),
 )
 
 
-def kernel_env(backend, schedule='postmix', premix_kernels='auto'):
+def kernel_env(backend, schedule='postmix'):
     env=dict(os.environ,HIPPYNN_USE_CUSTOM_KERNELS=backend,
              HIPPYNN_INTERACTION_SCHEDULE=schedule,HIPPYNN_TRITON_AUTOTUNE='fast')
     accelerated=backend not in ('False','pytorch')
     for family in ('ENV','TENSOR_ENV','INDEXMUL','POLYNOMIAL'):
         env[f'HIPPYNN_USE_{family}_KERNELS']='auto' if accelerated else ('pytorch_raw' if family=='ENV' else 'pytorch')
-    env['HIPPYNN_USE_PREMIX_KERNELS'] = premix_kernels if accelerated else 'pytorch'
     return env
 
 
 def kernel_selection(hippynn):
     from hippynn.custom_kernels.registry import (MessagePassingKernels, TensorMessagePassingKernels,
-                                                 IndexMulKernels, PolynomialKernels, PremixKernels)
+                                                 IndexMulKernels, PolynomialKernels)
     backend=hippynn.custom_kernels.CUSTOM_KERNELS_ACTIVE
     result={}
-    for family in (MessagePassingKernels,TensorMessagePassingKernels,IndexMulKernels,PolynomialKernels,PremixKernels):
+    for family in (MessagePassingKernels,TensorMessagePassingKernels,IndexMulKernels,PolynomialKernels):
         selected=family.select_implementation(backend)
         result[family.setting]=[name for name in family.get_available_implementations()
                                if family.get_implementation(name) is selected]
@@ -250,10 +245,10 @@ def subset(a):
     write_json(a.run/'frames.json',[frames[i] for i in selected])
 
 
-def config(a, stage, batch, epochs):
+def config(a, stage, batch, epochs, *, profiling=False):
     from config_gen import SPEC
     d = dict(SPEC)
-    d.update(network_type='hiphopnn',possible_species='0 1 6',n_atoms=90,dataset_prefix='acn_',
+    d.update(network_type='hiphopnn',n_features=a.features,possible_species='0 1 6',n_atoms=90,dataset_prefix='acn_',
         train_energies=str(stage=='A').lower(),train_forces=str(stage=='A').lower(),
         train_tdipoles='false',train_scaled_nacrs=str(stage=='B').lower(),
         include_ground_state='true',force_sign=-1,energy_weight=1.,force_weight=1.,
@@ -267,7 +262,7 @@ def config(a, stage, batch, epochs):
             gdv_source='file',gap_file_template='{prefix}GAP{pair}.npy',
             gdv_file_template='{prefix}GDV{pair}.npy',nacr_weight=1.,
             phasesign_corrected_scaled_nacr='false')
-    path=a.run/f'{stage}.inp'
+    path=a.run/(f'profile_{stage}.inp' if profiling else f'{stage}.inp')
     path.write_text('\n'.join(f'{k} = {v}' for k,v in d.items())+'\n')
     return path
 
@@ -285,16 +280,16 @@ def profile_device():
                 cuda=torch.version.cuda, hip=torch.version.hip, triton=triton.__version__)
 
 
-def read_profile(run, stage):
+def read_profile(run, stage, features):
     profile=json.loads((run/f'profile_{stage}.json').read_text())
     if (profile.get('source_commit') != source_commit() or profile.get('stage') != stage
-            or 'premix_kernels' not in profile or profile.get('device') != profile_device()):
-        raise ValueError(f'Reprofile stage {stage} with this checkout, GPU and software stack')
+            or profile.get('n_features') != features or profile.get('device') != profile_device()):
+        raise ValueError(f'Reprofile stage {stage} with this width, checkout, GPU and software stack')
     return profile
 
 
 def train(a):
-    profile=read_profile(a.run, a.stage)
+    profile=read_profile(a.run, a.stage, a.features)
     batch=profile['batch']
     modeldir=a.run/a.stage/'model'
     if modeldir.exists() and not a.resume: raise FileExistsError(f'{modeldir}: use --resume or a fresh run')
@@ -303,7 +298,7 @@ def train(a):
         with cfg.open('a') as f: f.write('restart = true\n')
     command=[sys.executable,str(TOOLS/'run_train_rndsplit.py'),'--config_file',str(cfg),
         '--trainer-dir',str(TRAIN),'--tools-dir',str(TOOLS),'--reuse-masks-from',str(a.run/'split')]
-    env=kernel_env(profile['backend'],profile['schedule'],profile['premix_kernels'])
+    env=kernel_env(profile['backend'],profile['schedule'])
     if a.stage=='B':
         stamp=json.loads((a.run/'genA_pool/genA_source.json').read_text())
         if stamp['best_model_sha256']!=digest(a.run/'A/model/best_model.pt'):
@@ -314,7 +309,7 @@ def train(a):
 
 def gena(a):
     if (a.run/'genA_pool').exists(): raise FileExistsError('genA_pool already exists; use a fresh run')
-    read_profile(a.run, 'A')
+    read_profile(a.run, 'A', a.features)
     records=json.loads((a.run/'profile_A_cases.json').read_text())
     safe=[r for r in records if r.get('backend')=='False' and r.get('mode')=='eval'
           and r.get('parity_passed')
@@ -396,8 +391,8 @@ def gradient_snapshot(model):
     return result
 
 
-def parity_path(run, stage, backend, schedule, premix_kernels, batch):
-    return run / f'parity_{stage}_{backend}_{schedule}_{premix_kernels}_{batch}.pt'
+def parity_path(run, stage, backend, schedule, n_features, batch):
+    return run / f'parity_{stage}_{backend}_{schedule}_{n_features}_{batch}.pt'
 
 
 def training_snapshot(model, outputs):
@@ -456,14 +451,14 @@ def recompute_reference(model, lossmod, inputs, targets, chunk):
 
 
 def profile_case(a):
-    os.environ.update(kernel_env(a.backend, a.schedule, a.premix_kernels))
+    os.environ.update(kernel_env(a.backend, a.schedule))
     import torch
     import hippynn
     import unified_training as ut
     if not torch.cuda.is_available(): raise RuntimeError('GPU profiling requires CUDA')
     torch.manual_seed(42)
     hippynn.settings.WARN_LOW_DISTANCES=False
-    cfgpath=config(a,a.stage,a.batch,2)
+    cfgpath=config(a,a.stage,a.batch,2,profiling=True)
     cfg=ut.merge_and_resolve(ut.parse_cli_args(['--config_file',str(cfgpath)]),ut.parse_config_file(str(cfgpath)))
     torch.backends.cuda.matmul.allow_tf32=cfg.allow_tf32
     torch.backends.cudnn.allow_tf32=cfg.allow_tf32
@@ -477,14 +472,17 @@ def profile_case(a):
     model=modules.model.cuda().train(a.mode != 'eval')
     lossmod=modules.loss.cuda()
     pool=Path(cfg.data_dir)
-    # Include all partitions only to benchmark shapes, never to update saved checkpoints.
-    inputs=[torch.as_tensor(np.array(array(pool,k)[:a.batch]),device='cuda') for k in info['inputs']]
-    targets=[torch.as_tensor(np.array(array(pool,k)[:a.batch]),device='cuda') for k in info['targets']]
+    # Match training rows across widths, schedules and the numerical reference.
+    ids = training_rows(a.run, pool)[:a.batch]
+    if len(ids) != a.batch:
+        raise ValueError('Insufficient training rows for this batch')
+    inputs=[torch.as_tensor(array(pool,k)[ids],device='cuda') for k in info['inputs']]
+    targets=[torch.as_tensor(array(pool,k)[ids],device='cuda') for k in info['targets']]
     inputs=[x if not x.is_floating_point() else x.float() for x in inputs]
     targets=[x if not x.is_floating_point() else x.float() for x in targets]
     targets=[x[:,None] if x.ndim==1 else x for x in targets]
     inputs=[x[:,None] if x.ndim==1 else x for x in inputs]
-    snapshot = parity_path(a.run, a.stage, a.backend, a.schedule, a.premix_kernels, a.batch)
+    snapshot = parity_path(a.run, a.stage, a.backend, a.schedule, a.features, a.batch)
     if a.mode == 'reference':
         torch.save(recompute_reference(model, lossmod, inputs, targets, a.chunk), snapshot)
         return
@@ -513,7 +511,7 @@ def profile_case(a):
     if a.mode == 'eval' and not all(torch.isfinite(x).all() for x in host_outputs):
         raise ValueError('Nonfinite evaluation outputs')
     result=dict(stage=a.stage,backend=a.backend,schedule=a.schedule,batch=a.batch,mode=a.mode,
-        premix_kernels=a.premix_kernels,allow_tf32=cfg.allow_tf32,
+        n_features=a.features,allow_tf32=cfg.allow_tf32,
         seconds=float(np.median(times)),peak_allocated=torch.cuda.max_memory_allocated(),
         peak_reserved=torch.cuda.max_memory_reserved(),
         **profile_device(),
@@ -526,12 +524,12 @@ def profile_case(a):
 
 def run_profile_case(a, case, mode, chunk=None):
     """Run each setting in a fresh interpreter. Only GPU memory errors are recoverable."""
-    tag = f"{a.stage}_{case['backend']}_{case['schedule']}_{case['premix_kernels']}_{case['batch']}"
+    tag = f"{a.stage}_{case['backend']}_{case['schedule']}_{case['n_features']}_{case['batch']}"
     suffix = mode if chunk is None else f'{mode}_{chunk}'
     log = a.run / f'profile_{tag}_{suffix}.log'
     cmd = [sys.executable, __file__, 'profile-case', '--run', str(a.run), '--stage', a.stage,
            '--batch', str(case['batch']), '--backend', case['backend'], '--schedule', case['schedule'],
-           '--mode', mode, '--premix-kernels', case['premix_kernels']]
+           '--mode', mode, '--features', str(case['n_features'])]
     if chunk is not None:
         cmd.extend(['--chunk', str(chunk)])
     print(f'Profiling {tag} {suffix}', flush=True)
@@ -547,7 +545,7 @@ def run_profile_case(a, case, mode, chunk=None):
 
 def save_cases(run, stage, records):
     write_json(run/f'profile_{stage}_cases.json', records)
-    columns = ('backend', 'schedule', 'premix_kernels', 'batch', 'mode', 'result', 'seconds',
+    columns = ('backend', 'schedule', 'n_features', 'batch', 'mode', 'result', 'seconds',
                'frames_per_second', 'allocated_GiB', 'reserved_GiB', 'parity_passed', 'reference_chunk')
     with (run/f'profile_{stage}.csv').open('w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=columns, extrasaction='ignore')
@@ -561,10 +559,17 @@ def save_cases(run, stage, records):
             writer.writerow(row)
 
 
+def training_rows(run, pool):
+    mask = np.load(run/'split/acn_split_mask_train.npy')
+    if mask.dtype != bool or mask.shape != (len(array(pool, 'R')),):
+        raise ValueError('Training mask does not match the input pool')
+    return np.random.default_rng(42).permutation(np.flatnonzero(mask))
+
+
 def profile(a):
     import torch
     pool = a.run/('pool' if a.stage == 'A' else 'genA_pool')
-    n_frames = len(array(pool, 'R'))
+    n_frames = len(training_rows(a.run, pool))
     batches = sorted(set(b for b in a.batches if b <= n_frames))
     if not batches or batches[0] < 1:
         raise ValueError('Specify positive batch sizes including one that fits the pool')
@@ -573,10 +578,10 @@ def profile(a):
     commit = source_commit()
     winner.unlink(missing_ok=True)
     records, candidates, references = [], [], {}
-    for backend, schedule, premix in PROFILE_VARIANTS:
+    for backend, schedule in PROFILE_VARIANTS:
         is_reference = backend == 'False' and schedule == 'postmix'
         for batch in batches:
-            case = dict(backend=backend, schedule=schedule, premix_kernels=premix, batch=batch)
+            case = dict(backend=backend, schedule=schedule, n_features=a.features, batch=batch)
             pair = []
             for mode in ('train', 'eval'):
                 if not run_profile_case(a, case, mode):
@@ -612,7 +617,7 @@ def profile(a):
                     reason = 'ok'
                 except AssertionError as exc:
                     reason = 'parity_failed'
-                    write_json(a.run/f'parity_failure_{a.stage}_{backend}_{schedule}_{premix}_{batch}.json',
+                    write_json(a.run/f'parity_failure_{a.stage}_{backend}_{schedule}_{a.features}_{batch}.json',
                                {'error': str(exc)})
             fits = len(pair) == 2 and all(r['peak_reserved'] <= .8*r['total'] for r in pair)
             if passed and not fits:
@@ -642,17 +647,25 @@ def main():
     p.add_argument('--run',type=Path,required=True)
     p.add_argument('--data',type=Path)
     p.add_argument('--stage',choices=['A','B'],default='A')
+    p.add_argument('--features',type=int,default=145,help='HIP-HOP width for both models (default 145)')
     p.add_argument('--epochs',type=int,default=300)
     p.add_argument('--batch',type=int,default=1)
     p.add_argument('--batches',type=int,nargs='+',default=[1,2,4,8,16,32,64])
     p.add_argument('--chunk',type=int,default=16)
     p.add_argument('--device',default='cuda')
     p.add_argument('--backend',choices=['False','triton'],default='triton')
-    p.add_argument('--schedule',choices=['postmix','premix','heuristic'],default='postmix')
-    p.add_argument('--premix-kernels',choices=['auto','pytorch','triton','triton_tiled'],default='auto')
+    p.add_argument('--schedule',choices=['postmix','premix','auto','heuristic'],default='postmix')
     p.add_argument('--mode',choices=['train','eval','reference'],default='train')
     p.add_argument('--resume',action='store_true')
-    a=p.parse_args(); a.run=a.run.resolve(); a.run.mkdir(parents=True,exist_ok=True)
+    a=p.parse_args()
+    if a.features < 1: p.error('--features must be positive')
+    a.run=a.run.resolve(); a.run.mkdir(parents=True,exist_ok=True)
+    if a.command not in ('prepare', 'subset', 'profile-case'):
+        for stage in ('A', 'B'):
+            if (a.run/stage/'model').exists():
+                from run_train_rndsplit import read_cfg
+                if int(read_cfg(a.run/f'{stage}.inp')['n_features']) != a.features:
+                    p.error(f'Stage {stage} has a different width. Use a separate run directory.')
     globals()[a.command.replace('-','_')](a)
 
 

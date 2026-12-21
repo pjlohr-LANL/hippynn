@@ -103,15 +103,6 @@ class GraphModule(torch.nn.Module):
     def get_module(self, node):
         return self.moddict[self.names_dict[node]]
 
-    def _call_node(self, node, inputs):
-        module = self.get_module(node)
-        # Modules may be shared between graphs or replaced after graph construction.
-        # Resolve graph-specific options from the active modules, without reading tensors.
-        options = getattr(type(node), "_forward_kwargs", None)
-        if options is None:
-            return module(*inputs)
-        return module(*inputs, **options(node, self.get_module))
-
     def print_structure(self, suppress=True):
         """Pretty-print the structure of the nodes and links comprising this graph."""
         in_nodes = {n: "I{}".format(i) for i, n in enumerate(self.input_nodes)}
@@ -170,7 +161,7 @@ class GraphModule(torch.nn.Module):
         }
 
         for this_node in self.forward_output_list:
-            computed[this_node] = self._call_node(this_node, (computed[inkey] for inkey in this_node.parents))
+            computed[this_node] = self.get_module(this_node)(*(computed[inkey] for inkey in this_node.parents))
 
         return tuple(computed[x] for x in self.nodes_to_compute)
 
@@ -214,7 +205,7 @@ class _DebugGraphModule(GraphModule):
                 print("module:", module)
                 print("Inputs for this node:", [x.name for x in inputs_for_this_node])
                 print("input devices:", [(x.device if isinstance(x, torch.Tensor) else type(x)) for x in inputs])
-                value = self._call_node(this_node, inputs)
+                value = module(*inputs)
                 # print("inputs:",inputs)
                 # print("Value:",value)
                 if isinstance(value, torch.Tensor):

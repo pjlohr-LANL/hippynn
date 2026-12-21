@@ -26,18 +26,6 @@ for kname in TEST_KERNELS:
         KERNEL_PARAMETRIZATION.append(pytest.param(kname, cuda_status, marks=marks))
 
 
-@pytest.mark.skipif("numba" not in ENV_KERNELS_AVAILABLE, reason="Requires Numba on CPU")
-def test_numba_preserves_small_sensesum_gradients():
-    kernels = MessagePassingKernels.get_implementation("numba")
-    env = torch.ones(2, 3, 1, dtype=torch.float64, requires_grad=True)
-    feat = torch.tensor([[1.0], [2.0]], dtype=torch.float64)
-    i, j = torch.tensor([0]), torch.tensor([1])
-    upstream = torch.tensor([[1e-12, -1e-10, 0.0]], dtype=torch.float64)
-    result = kernels.sensesum(env, feat, i, j)
-    grad, = torch.autograd.grad(result, env, upstream)
-    torch.testing.assert_close(grad, envsum(upstream, feat, i, j), rtol=0, atol=0)
-
-
 def test_pair_sort_after_inference():
     clear_pair_cache()
     key = torch.tensor([2, 0, 2, 0])

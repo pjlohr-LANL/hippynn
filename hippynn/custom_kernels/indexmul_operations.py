@@ -25,10 +25,8 @@ itself calls indexmul directly; we name angdot so that we can test and time it.
 See the :doc:`/user_guide/ckernels` section of the documentation for more information.
 """
 
-import torch
-
 from .. import custom_kernels
-from .registry import MessagePassingKernels, PremixKernels
+from .registry import MessagePassingKernels
 
 
 # Note: We use unsqueeze and squeeze rather than indexing, e.g. x[:, :, None] or y[..., 0].
@@ -112,38 +110,6 @@ def featsum(env, sense, pair_first, pair_second, *, indexmul=None):
     return result.squeeze(3).squeeze(1)
 
 
-def _check_pair_operands(x, y, rows, n_atoms):
-    # Check metadata only. As for indexmul, the caller supplies in-range indices.
-    if x.device != y.device or x.dtype != y.dtype or not x.is_floating_point():
-        raise TypeError("Pair operands must have the same floating dtype and device")
-    if rows.shape != (x.shape[0],) or rows.device != x.device:
-        raise ValueError("Expected one index per pair on the operand device")
-    if rows.dtype not in (torch.int32, torch.int64):
-        raise ValueError("Expected int32 or int64 indices")
-    if n_atoms < 0 or (n_atoms == 0 and x.shape[0] != 0):
-        raise ValueError("Expected a nonnegative atom count and at least one atom for nonempty pairs")
-
-
-def _check_mixmsg(sense, premixed, pair_second):
-    if sense.ndim != 2 or premixed.ndim != 3 or sense.shape[1] != premixed.shape[1]:
-        raise ValueError("Expected sense[n_pairs, n_dist] and premixed[n_atoms, n_dist, nf_out]")
-    _check_pair_operands(sense, premixed, pair_second, premixed.shape[0])
-
-
-def _mixmsg_by_feature(sense, premixed, pair_second, *, width, kernel):
-    """Feature columns are independent. Autograd sums the sensitivity gradients from all tiles."""
-    tiles = premixed.split(width, dim=2)
-    return torch.cat([kernel(sense, tile, pair_second) for tile in tiles], dim=1)
-
-
-def _check_angsum(angular, messages, pair_first, n_atoms):
-    if angular.ndim != 2 or messages.ndim != 2 or angular.shape[0] != messages.shape[0]:
-        raise ValueError("Expected angular[n_pairs, n_tensor] and messages[n_pairs, nf_out]")
-    if not isinstance(n_atoms, (int, torch.SymInt)) or isinstance(n_atoms, bool):
-        raise TypeError("Expected an integer atom count")
-    _check_pair_operands(angular, messages, pair_first, n_atoms)
-
-
 def mixmsg(sense, premixed, pair_second, *, indexmul=None):
     """
     Computes the inner product of the radial sensitivities with the features from
@@ -156,7 +122,6 @@ def mixmsg(sense, premixed, pair_second, *, indexmul=None):
     :param indexmul: indexed bilinear product, by default the active indexmul implementation
     :return: messages (n_pairs, nf_out) floating point tensor
     """
-    _check_mixmsg(sense, premixed, pair_second)
     if indexmul is None:
         indexmul = custom_kernels.indexmul
     result = indexmul(
@@ -182,7 +147,6 @@ def angsum(angular, messages, pair_first, n_atoms, *, indexmul=None):
     :param indexmul: indexed bilinear product, by default the active indexmul implementation
     :return: tensor features (n_atoms, n_tensor, nf_out) floating point tensor
     """
-    _check_angsum(angular, messages, pair_first, n_atoms)
     if indexmul is None:
         indexmul = custom_kernels.indexmul
     result = indexmul(
@@ -226,4 +190,3 @@ def angdot(tensor_features, pair_values, pair_first, *, indexmul=None):
 
 
 indexmul_env_kernels = MessagePassingKernels("indexmul", envsum, sensesum, featsum, wrap=False)
-indexmul_premix_kernels = PremixKernels("pytorch", mixmsg, angsum)  # With the active indexmul, like tensor_envsum with envsum.

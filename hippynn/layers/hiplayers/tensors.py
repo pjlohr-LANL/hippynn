@@ -2,7 +2,6 @@
 Interaction functions for hip-hop-nn
 """
 import collections
-from contextlib import nullcontext
 import itertools
 import torch
 
@@ -15,6 +14,8 @@ try:
 
     shared_intermediates = opt_einsum.shared_intermediates
 except ImportError:
+    from contextlib import nullcontext
+
     shared_intermediates = nullcontext
 
 ndim = 3  # spatial dimensions
@@ -172,8 +173,7 @@ class TensorExtractor(torch.nn.Module):
     def forward(self, rhats):
         s = v = q = t = None
         s = torch.ones(rhats.shape[0], device=rhats.device, dtype=rhats.dtype).unsqueeze(1)
-        # opt_einsum's thread-local cache cannot be traced by torch.compile.
-        with nullcontext() if torch.compiler.is_compiling() else shared_intermediates():
+        with shared_intermediates():  # opt_einsum or null, see import logic
             if self.l_max > 0:
                 v = rhats
             if self.l_max > 1:

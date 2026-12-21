@@ -20,8 +20,10 @@ class WorkflowTests(unittest.TestCase):
     def test_benchmark_launcher_isolates_both_stages(self):
         """Use a stand-in for Python to check the Slurm command without a GPU."""
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
+            root = Path(d).resolve()
             run = root/'prepared'
+            (run/'split').mkdir(parents=True)
+            (run/'split/acn_split_mask_train.npy').touch()
             repo = w.ROOT.parents[1]
             launcher = Path(__file__).with_name('run.sbatch').resolve()
             stub = root/'python'
@@ -29,7 +31,7 @@ class WorkflowTests(unittest.TestCase):
                             'printf "%s\\n" "$@" >> "$RUN.args"\n')
             stub.chmod(0o700)
             env = dict(PATH=os.environ['PATH'], SLURM_SUBMIT_DIR=str(repo), PY=str(stub),
-                       RUN=str(run), BENCH_DIR=str(root/'results'))
+                       RUN=str(run), BENCH_DIR=str(root/'results'), FEATURES='45')
             for stage, pool in [('A', 'pool'), ('B', 'genA_pool')]:
                 source = run/pool
                 source.mkdir(parents=True)
@@ -45,9 +47,10 @@ class WorkflowTests(unittest.TestCase):
                 subprocess.run(['bash', launcher], cwd=root, env=env, check=True, capture_output=True)
                 out, = (root/'results').glob(f'{stage}-*')
                 self.assertEqual((out/pool).resolve(), source)
+                self.assertEqual((out/'split').resolve(), run/'split')
                 args = (root/'prepared.args').read_text().splitlines()
                 self.assertEqual(args[1:], ['profile', '--stage', stage, '--run', str(out),
-                                             '--batches', *env.get('BATCHES', '1 16 64').split()])
+                                             '--features', '45', '--batches', *env.get('BATCHES', '1 16 64').split()])
                 (root/'prepared.args').unlink()
                 self.assertFalse((run/f'{stage}.inp').exists())
 
@@ -65,9 +68,6 @@ class WorkflowTests(unittest.TestCase):
         reference=w.kernel_env('False')
         self.assertEqual(reference['HIPPYNN_USE_ENV_KERNELS'],'pytorch_raw')
         self.assertEqual(reference['HIPPYNN_USE_POLYNOMIAL_KERNELS'],'pytorch')
-        self.assertEqual(reference['HIPPYNN_USE_PREMIX_KERNELS'],'pytorch')
-        tiled=w.kernel_env('triton','premix','triton_tiled')
-        self.assertEqual(tiled['HIPPYNN_USE_PREMIX_KERNELS'],'triton_tiled')
         optimized=w.kernel_env('triton','premix')
         self.assertEqual(optimized['HIPPYNN_INTERACTION_SCHEDULE'],'premix')
         self.assertEqual(optimized['HIPPYNN_USE_POLYNOMIAL_KERNELS'],'auto')
@@ -80,25 +80,28 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             run = Path(d)
             (run/'pool').mkdir()
-            np.save(run/'pool/acn_R.npy', np.zeros((40, 90, 3)))
+            np.save(run/'pool/acn_R.npy', np.zeros((80, 90, 3)))
+            (run/'split').mkdir()
+            np.save(run/'split/acn_split_mask_train.npy',np.arange(80)%2==0)
+            self.assertEqual(set(w.training_rows(run,run/'pool')),set(range(0,80,2)))
             args = SimpleNamespace(run=run, stage='A', epochs=1, resume=False, device='cuda',
-                                   batches=[1, 16, 32, 64])
+                                   features=96, batches=[1, 16, 32, 64])
 
             def profile_case(cmd, **kwargs):
                 options = dict(zip(cmd[3::2], cmd[4::2], strict=True))
                 batch = int(options['--batch'])
-                backend, schedule, kernels = (options[k] for k in ('--backend', '--schedule', '--premix-kernels'))
-                tiled = kernels == 'triton_tiled'
-                bad = tiled and schedule == 'premix'
+                backend, schedule = options['--backend'], options['--schedule']
+                self.assertEqual(options['--features'], '96')
+                bad = backend=='triton' and schedule=='premix'
                 mode = options['--mode']
                 if mode == 'train':
                     snapshot = {'outputs': {'e': torch.ones(1)}, 'gradients': {'w': torch.tensor(float(bad))}}
-                    torch.save(snapshot, w.parity_path(run, 'A', backend, schedule, kernels, batch))
+                    torch.save(snapshot, w.parity_path(run, 'A', backend, schedule, 96, batch))
                 w.write_json(run/'profile_case.json', dict(
-                    mode=mode, batch=batch, backend=backend, schedule=schedule, premix_kernels=kernels,
+                    mode=mode, batch=batch, backend=backend, schedule=schedule, n_features=96,
                     peak_reserved=81 if batch > 16 and mode == 'eval' else 80, total=100,
-                    peak_allocated=50, kernel_families={'USE_PREMIX_KERNELS': [kernels]},
-                    seconds=0.01 if bad else (1.0 if tiled else (2.0 if schedule=='premix' else 3.0))))
+                    peak_allocated=50, kernel_families={'USE_ENV_KERNELS': [backend]},
+                    seconds=0.01 if bad else (1.0 if schedule=='auto' else (2.0 if schedule=='premix' else 3.0))))
                 return SimpleNamespace(returncode=0)
 
             with patch.object(w, 'source_commit', return_value='tested'), \
@@ -107,10 +110,12 @@ class WorkflowTests(unittest.TestCase):
                     w.profile(args)
                 result = json.loads((run/'profile_A.json').read_text())
                 self.assertEqual(result['batch'], 16)
-                self.assertEqual(result['kernel_families']['USE_PREMIX_KERNELS'], ['triton_tiled'])
+                self.assertEqual(result['n_features'],96)
+                with self.assertRaisesRegex(ValueError, 'Reprofile'):
+                    w.read_profile(run,'A',145)
                 self.assertTrue((run/'profile_A.csv').is_file())
-                self.assertTrue((run/'profile_A_triton_heuristic_triton_16_train.log').is_file())
-                self.assertTrue((run/'parity_failure_A_triton_premix_triton_tiled_1.json').exists())
+                self.assertTrue((run/'profile_A_triton_auto_96_16_train.log').is_file())
+                self.assertTrue((run/'parity_failure_A_triton_premix_96_1.json').exists())
                 self.assertFalse(list(run.glob('profile_*_64_train.log')))
                 with patch.object(w.subprocess, 'run') as generate:
                     w.gena(args)
@@ -118,8 +123,9 @@ class WorkflowTests(unittest.TestCase):
                 with patch.object(w.subprocess, 'run') as train:
                     w.train(args)
                 env = train.call_args.kwargs['env']
-                self.assertEqual(env['HIPPYNN_USE_PREMIX_KERNELS'], 'triton_tiled')
-                self.assertEqual(env['HIPPYNN_INTERACTION_SCHEDULE'], 'heuristic')
+                self.assertEqual(env['HIPPYNN_INTERACTION_SCHEDULE'], 'auto')
+                self.assertIn('n_features = 96\n',(run/'A.inp').read_text())
+                self.assertIn('n_features = 96\n',w.config(args,'B',16,1).read_text())
                 with patch.object(w, 'profile_device', return_value={'gpu': 'MI250X'}):
                     with self.assertRaisesRegex(ValueError, 'Reprofile'):
                         w.train(args)
@@ -134,7 +140,9 @@ class WorkflowTests(unittest.TestCase):
             run = Path(d)
             (run/'genA_pool').mkdir()
             np.save(run/'genA_pool/acn_R.npy', np.zeros((8, 90, 3)))
-            args = SimpleNamespace(run=run, stage='B', batches=[1, 4, 8])
+            (run/'split').mkdir()
+            np.save(run/'split/acn_split_mask_train.npy',np.ones(8,dtype=bool))
+            args = SimpleNamespace(run=run, stage='B', features=145, batches=[1, 4, 8])
 
             def run_case(a, case, mode, chunk=None):
                 size = case['batch']
@@ -153,7 +161,7 @@ class WorkflowTests(unittest.TestCase):
                     patch.object(w, 'source_commit', return_value='test'), \
                     patch.object(w, 'run_profile_case', side_effect=run_case):
                 w.profile(args)
-                winner = w.read_profile(run, 'B')
+                winner = w.read_profile(run, 'B', args.features)
                 self.assertEqual((winner['batch'], winner['parity_batch'], winner['reference_chunk']), (4, 4, 1))
                 cases = json.loads((run/'profile_B_cases.json').read_text())
                 self.assertTrue(any(r['batch']==8 and r['result']=='no_reference' for r in cases))

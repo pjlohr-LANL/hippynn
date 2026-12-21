@@ -27,15 +27,7 @@ from torch import Tensor
 import triton
 import triton.language as tl
 from ..env.env_triton import env_short_list
-from ..utils import (
-    BLOCK_SIZES,
-    _lock_device,
-    register_autotuner,
-    register_product_sums_autograd,
-    resort_pairs,
-    resort_pairs_cached,
-    tuning_parameters,
-)
+from ..utils import BLOCK_SIZES, _lock_device, register_autotuner, resort_pairs, resort_pairs_cached, tuning_parameters
 from ..registry import TensorMessagePassingKernels
 from .tensor_env_pytorch import tensor_envsum as tensor_envsum_alternative
 
@@ -325,7 +317,44 @@ def _empty_products(env, tensors, sense, features, compute, pair_second, atom_id
     return tuple(ref.new_empty(shape if c else (0,)) for c, shape in zip(compute, shapes, strict=True))
 
 
-register_product_sums_autograd(tensor_products, n_operands=4)
+def _setup_context(ctx, inputs, output):
+    env, tensors, sense, features, compute, pair_second, atom_ids, atom_starts = inputs
+    # Save the original inputs for double backward, not the contiguous copies used by the kernel.
+    ctx.save_for_backward(env, tensors, sense, features, pair_second, atom_ids, atom_starts)
+    ctx.compute = compute
+    ctx.set_materialize_grads(False)
+
+
+def _backward(ctx, *grad_outputs):
+    *operands, pair_second, atom_ids, atom_starts = ctx.saved_tensors
+    needs_grad = ctx.needs_input_grad[:4]
+
+    # Output k is the product of the three inputs other than input k, summed
+    # over the appropriate indices. Put the gradient of the loss with respect
+    # to output k in place of input k and compute the other three sums.
+    # For example, for Tsz we put g = dL/dTsz in place of E:
+    #   dT[ij,t]     = sum_{nu,b}   g[i,t,nu,b] s[ij,nu] z[j,b]   (Esz)
+    #   ds[ij,nu]    = sum_{t,b}    g[i,t,nu,b] T[ij,t] z[j,b]    (ETz)
+    #   dz[j,b]      = sum_{i,t,nu} g[i,t,nu,b] T[ij,t] s[ij,nu]  (ETs)
+    # If we computed several outputs we add up the contributions from each.
+    # Thus for tensor_envsum (Tsz only) we need just one call for the backwards
+    # pass and up to three for the double-backwards pass (Esz, ETz and ETs).
+    grads = [None] * 4
+    for k, (computed, grad) in enumerate(zip(ctx.compute, grad_outputs, strict=True)):
+        compute = [m != k and needs_grad[m] for m in range(4)]
+        if not computed or grad is None or not any(compute):
+            continue
+        args = list(operands)
+        args[k] = grad
+        outputs = tensor_products(*args, compute, pair_second, atom_ids, atom_starts)
+        for m, out in enumerate(outputs):
+            if compute[m]:
+                grads[m] = out if grads[m] is None else grads[m] + out
+
+    return (*grads, None, None, None, None)
+
+
+tensor_products.register_autograd(_backward, setup_context=_setup_context)
 
 
 def tensor_envsum(tensors, sense, features, pair_first, pair_second):

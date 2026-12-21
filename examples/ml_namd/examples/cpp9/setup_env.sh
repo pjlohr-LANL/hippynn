@@ -2,8 +2,8 @@
 # Install only into a dedicated environment, never into ALF.
 set -euo pipefail
 REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-VENV=${VENV:-$HOME/.venvs/cpp9-kernels}
-PYTHON314=${PYTHON314:-/usr/projects/hpcsoft/pe/installs/cos3-x86_64-cc80/miniforge/26.9.4/bin/python}
+VENV=${VENV:-$HOME/.venvs/hippynn-widths}
+PYTHON314=${PYTHON314:-python3.14}
 if [[ ! -x "$VENV/bin/python" ]]; then
     uv venv --python "$PYTHON314" "$VENV"
 fi

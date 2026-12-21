@@ -81,9 +81,7 @@ class _CacheEntry:
                 # may need to save it for a backwards pass later on.
                 with torch.inference_mode(False):
                     entry = cls(key, output_size)
-            else:
-                entries.remove(entry)
-            entries.append(entry)  # Discard the least recently used pairs first.
+                entries.append(entry)
             return entry
         finally:
             lock.release()
@@ -163,58 +161,6 @@ def _lock_device(tensor):
             yield
     finally:
         _DEVICE_CONTEXT_LOCK.release()
-
-
-def register_product_sums_autograd(op, n_operands):
-    """
-    Registers the backwards pass of a pytorch custom op for sums over the product of several operands.
-
-    The arguments are the operands, a list ``compute`` of which outputs we need, the index
-    tensors and then any sizes. Output k has the same shape as operand k. It is the product of
-    the other operands, summed over the pairs and indices on which it doesn't depend.
-    We pass None for unused operands and return empty tensors for unused outputs.
-
-    :param op: pytorch custom op
-    :param n_operands: number of floating point operands, and of outputs
-    """
-
-    def setup_context(ctx, inputs, output):
-        operands, compute, indices = inputs[:n_operands], inputs[n_operands], inputs[n_operands + 1 :]
-        # Save the original inputs for double backward, not the contiguous copies used by the kernel.
-        ctx.save_for_backward(*operands, *(t for t in indices if isinstance(t, torch.Tensor)))
-        ctx.sizes = [n for n in indices if not isinstance(n, torch.Tensor)]
-        ctx.compute = compute
-        ctx.set_materialize_grads(False)
-
-    def backward(ctx, *grad_outputs):
-        operands, indices = ctx.saved_tensors[:n_operands], ctx.saved_tensors[n_operands:]
-        needs_grad = ctx.needs_input_grad[:n_operands]
-
-        # Output k is the product of the inputs other than input k, summed over the
-        # appropriate indices. Put the gradient of the loss with respect to output k in
-        # place of input k and compute the other sums. For example, for Tsz in
-        # tensor_envsum we put g = dL/dTsz in place of E:
-        #   dT[ij,t]     = sum_{nu,b}   g[i,t,nu,b] s[ij,nu] z[j,b]   (Esz)
-        #   ds[ij,nu]    = sum_{t,b}    g[i,t,nu,b] T[ij,t] z[j,b]    (ETz)
-        #   dz[j,b]      = sum_{i,t,nu} g[i,t,nu,b] T[ij,t] s[ij,nu]  (ETs)
-        # If we computed several outputs we add up the contributions from each.
-        # Thus for tensor_envsum (Tsz only) we need just one call for the backwards
-        # pass and up to three for the double-backwards pass (Esz, ETz and ETs).
-        grads = [None] * n_operands
-        for k, (computed, grad) in enumerate(zip(ctx.compute, grad_outputs, strict=True)):
-            compute = [m != k and needs_grad[m] for m in range(n_operands)]
-            if not computed or grad is None or not any(compute):
-                continue
-            args = list(operands)
-            args[k] = grad
-            outputs = op(*args, compute, *indices, *ctx.sizes)
-            for m, out in enumerate(outputs):
-                if compute[m]:
-                    grads[m] = out if grads[m] is None else grads[m] + out
-
-        return (*grads, None, *(None for _ in indices), *(None for _ in ctx.sizes))
-
-    op.register_autograd(backward, setup_context=setup_context)
 
 
 BLOCK_SIZES = (1, 2, 4, 8, 16, 32, 64, 128, 256)

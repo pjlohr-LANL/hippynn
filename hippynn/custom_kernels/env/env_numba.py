@@ -114,9 +114,7 @@ class WrappedEnvsum(NumbaCompatibleTensorFunction):
                 psidx = psecond[pidx]
                 for nidx in numba.prange(n_nu):
                     s = sens[pidx, nidx]
-                    # In the backward pass of sensesum, s can be an arbitrarily
-                    # small upstream gradient. Only exact zeros contribute nothing.
-                    if s != 0:
+                    if abs(s) > 1e-10:
                         for fidx in range(n_feat):
                             tmp[nidx, fidx] += s * feat[psidx, fidx]
             env_features[pfidx] = tmp

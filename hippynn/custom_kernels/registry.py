@@ -139,17 +139,6 @@ class TensorMessagePassingKernels(KernelRegistry):
     recommended = ("triton_indexmul", "triton", "mps_indexmul", "pytorch")
 
 
-class PremixKernels(KernelRegistry):
-    """
-    Implementations of :func:`hippynn.custom_kernels.indexmul_operations.mixmsg`
-    and :func:`hippynn.custom_kernels.indexmul_operations.angsum`.
-    """
-
-    ops = ("mixmsg", "angsum")
-    setting = "USE_PREMIX_KERNELS"
-    recommended = ("triton", "pytorch")
-
-
 class IndexMulKernels(KernelRegistry):
     """Implementations of :func:`hippynn.custom_kernels.indexed_bilinear.indexmul_pytorch.indexmul`."""
 
