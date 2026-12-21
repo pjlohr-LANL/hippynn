@@ -130,8 +130,6 @@ New Features:
   They load the premixed features once for each atom rather than for each pair, and compute both derivatives
   together in the backwards pass. For wide tables we automatically time splitting the features
   into tiles against using indexmul and cache the faster choice.
-- In the first interaction layer of HIP-NN-TS and HIP-HOP-NN, we now use the species to skip the zeros of the one-hot
-  input features in the ``"postmix"`` sum.
 - Added ``TRITON_AUTOTUNE`` to control how many configurations to try for the triton
   interaction kernels (``"off"``, ``"fast"``, ``"moderate"`` or ``"full"``). The default is ``"fast"``.
 - Use ``custom_kernels.clear_caches()`` to clear the cached pair orderings, interaction
