@@ -1,6 +1,6 @@
 # HIPPYNN benchmarks on MI250X and A100
 
-These scripts compare grouped premix kernels, first-layer species handling and selected excited-state derivatives. They use synthetic inputs. No trained model, external dataset or scheduler script is required.
+The timing studies compare grouped premix kernels, first-layer species handling and selected excited-state derivatives using synthetic inputs. The separate [PySEQM validation](#trained-model-validation-with-pyseqm) requires trained checkpoints and matching initial conditions.
 
 Both GPUs use the same branch, directory, pinned source trees, random seeds, warm-ups and timed cases. The original MI250X results from `1fb0b4f` work with the comparison script without a rerun.
 
@@ -91,3 +91,37 @@ The second run reverses tree, policy and density order. Each of `density-base3.c
 Match runs by tree, width, workload and spacing. Sort by `neighbors`, the number of directed pairs per atom (about 4.17 to 35). The two forced schedules keep first-layer postmix. A `post_pre_over_postmix` below 1 favors hidden-layer premix and above 1 favors hidden-layer postmix. Report where the winner changes between adjacent densities, including any disagreements between runs. Compare `auto_over_best` separately.
 
 For approved sharing, save each run under its own results directory with the two density CSVs, `device.json` and `tree-ids.txt`. Keep raw logs private.
+
+## Trained model validation with PySEQM
+
+This standalone check compares upstream development (`8edb99a`) with fork PR #3 (`6a11238`). Both use the same composed surface-hopping adapter (`25ca585`) in separate processes. The reference evaluates the saved Model A force nodes. The candidate must use `multistate_forces` for S1–S3 with `create_graph=False`. The runner checks which path actually ran. It uses eager PyTorch with FP64 models and the adapter's usual FP32 rounding of force differences. The kernel changes from #2 and #4 are excluded.
+
+Use the full fork clone above. Skip `prepare.py`. Use Python 3.14+ and PyTorch 2.15+ with the HIPPYNN and PySEQM dependencies, including Matplotlib. To use the tested [PySEQM revision](https://github.com/lanl/PYSEQM/commit/e273f6d6f72bb2ced3f0e1a8491b39d09f4d2b5c), run these commands in scratch before starting the trial.
+
+```bash
+git init -q pyseqm
+git -C pyseqm fetch --depth=1 https://github.com/lanl/PYSEQM.git e273f6d6f72bb2ced3f0e1a8491b39d09f4d2b5c
+git -C pyseqm checkout --detach FETCH_HEAD
+export PYTHONPATH="$PWD/pyseqm${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Set these variables to private paths. Use only trusted checkpoints. The loader unpickles `experiment_structure.pt` and loads `best_model.pt` in each model directory.
+
+- `MODEL_A` holds a trained energy and force model with inputs `Z`, `R`, outputs `sE0` through `sE3` and negative energy gradients `F1` through `F3`.
+- `MODEL_B` holds its matching direct v3 coupling model with `GDV` and `GAP` inputs and `dENACR` outputs for pairs 12, 13 and 23.
+- `R0` and `V0` are matching `.npy` arrays of shape `(N, 15, 3)` in Å and Å/fs. `Z` is a `.npy` array of shape `(15,)` or `(N, 15)`. The adapter expects atomic numbers `8 8 6 6 6 6 6 1 1 1 1 1 1 1 1` in training order.
+
+Run from scratch with one verified MI250X GCD visible. Use a new output file for each run. For a CPU check, omit `BENCHMARK_GPU` and pass `--device cpu`.
+
+```bash
+BENCHMARK_GPU=mi250x python hippynn-bench/benchmarks/mi250x/validate_pr3.py \
+  --device cuda --model-a "$MODEL_A" --model-b "$MODEL_B" \
+  --coords "$R0" --velocities "$V0" --species "$Z" \
+  --output pr3-validation.json
+```
+
+The defaults start the first three trajectories on S3 and run eight 0.1 fs steps with seed 422. Use `--start`, `--count`, `--steps` and `--seed` to repeat a specific window. The comparison covers energies, forces, signed gaps and scaled couplings from the first evaluation onward, plus coordinates, velocities, active forces, phase-matched couplings, time-derivative couplings and electronic amplitudes after each step. Floating-point tolerances are `atol=1e-8` and `rtol=1e-6`. Active states and hop events must match exactly. Nonfinite data, zero excited-state gaps, gap sign disagreements and early termination fail the check.
+
+Model B predicts couplings directly. To also test charge-derived couplings, append `--charge-model "$CHARGE_MODEL"` for a separate saved all-pairs `NACRMultiStateNode` output with at least three channels. Supply both `--charge-coords` and `--charge-species` if that checkpoint needs its own inputs. The same frame window applies. This compares the last and first upper-triangular pairs, in that order, with slices from the reference. Without this checkpoint the JSON reports `"charge_pairs": "not tested"`.
+
+Only a successful comparison writes the aggregate JSON. Keep checkpoints, initial conditions, trajectories and logs private. Report the PySEQM revision with the numerical differences and hop counts. A run with zero hops leaves hop acceptance and velocity rescaling untested. This short check cannot establish population statistics or long-term stability.
