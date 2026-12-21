@@ -12,10 +12,13 @@ from models import ck, interaction_sums as sums, make_case, make_model, settings
 
 
 # Change pair counts at fixed atom count, then change batch size and system size.
-cases = [(32, 3., (3, 2, 2)), (32, 1.15, (3, 2, 2)), (4, 1.15, (3, 2, 2)), (12, .9, (4, 3, 3))]
+standard_cases = [(32, 3., (3, 2, 2)), (32, 1.15, (3, 2, 2)), (4, 1.15, (3, 2, 2)), (12, .9, (4, 3, 3))]
+# Keep the original dense endpoint. Spacings sample distinct neighbor shells of the seeded grid.
+spacings = (3., 2.82, 2.5, 2.31, 2.1, 1.9, 1.8, 1.785, 1.7, 1.63, 1.5, 1.4, 1.3, 1.25, 1.15, .9)
+density_cases = [(12, spacing, (4, 3, 3)) for spacing in spacings]
 workloads = {"forward": ("ground", 0), "ground": ("ground", 1), "excited": ("excited", 2),
              "excited_couplings": ("selected", 4)}
-orders = ("auto", "postmix", "premix", "post_pre", "pre_post")
+standard_orders = ("auto", "postmix", "premix", "post_pre", "pre_post")
 
 
 def configure(net, order):
@@ -38,11 +41,13 @@ def automatic(net, compiled):
     return [by_shape[layer.int_weights.shape] for layer in net.interaction_layers]
 
 
-def check_backward(net, step, expected):
+def check_backward(net, step, expected, atoms, pairs):
     # Observe actual reverse passes outside the timed region and the compiled forward.
     calls = []
 
     def observe(module, args, features):
+        if args[0].shape[0] != atoms or args[1].numel() != pairs:
+            raise RuntimeError(f"Expected {atoms} atoms and {pairs} directed pairs at the network input")
         node = features[-1].grad_fn
         if "CompiledFunctionBackward" not in type(node).__name__:
             raise RuntimeError(f"Expected a compiled backward, got {node}")
@@ -70,6 +75,11 @@ def measure(step, forward, args):
 
 def benchmark(args, width, workload):
     mode, backwards = workloads[workload]
+    cases = standard_cases
+    orders = standard_orders
+    if args.density:
+        cases = density_cases[::-1] if args.reverse else density_cases
+        orders = ("auto", "postmix", "post_pre")
     settings.INTERACTION_SCHEDULE = "postmix"
     ck.clear_caches()
     graph, _ = make_model("HipnnQuad", width, mode, args.device)
@@ -79,7 +89,7 @@ def benchmark(args, width, workload):
         step, _ = make_case("HipnnQuad", width, mode, spacing, batch, args.device, graph=graph, grid_shape=shape)
         ck.utils.clear_pair_cache()
         reference[i] = [v.cpu().double() for v in step(forward_only=backwards == 0)]
-    for compiled in (False, True):
+    for compiled in ((True,) if args.density else (False, True)):
         rows = {}
         for order in reversed(orders) if args.reverse else orders:
             torch.compiler.reset()
@@ -96,10 +106,12 @@ def benchmark(args, width, workload):
                 row = rows.setdefault(i, dict(width=width, workload=workload, execution="compiled" if compiled else "eager",
                                               batch=batch, atoms=atoms, pairs=pairs, reps=args.reps,
                                               reverse=args.reverse, max_rel_l2=0.))
+                if args.density:
+                    row.update(spacing=spacing, neighbors=pairs / atoms)
                 sums._schedule_cache.clear()
                 with torch.compiler.set_stance("fail_on_recompile" if compiled and i else "default"):
                     if compiled and backwards:
-                        check_backward(net, step, backwards)
+                        check_backward(net, step, backwards, atoms, pairs)
                     ms, values = measure(step, backwards == 0, args)
                 if order == "auto":
                     row["first"], row["hidden"] = automatic(net, compiled)
@@ -115,6 +127,8 @@ def benchmark(args, width, workload):
             best = min(orders[1:], key=lambda name: row[name + "_ms"])
             row["best_forced"] = best
             row["auto_over_best"] = row["auto_ms"] / row[best + "_ms"]
+            if args.density:
+                row["post_pre_over_postmix"] = row["post_pre_ms"] / row["postmix_ms"]
             yield row
 
 
@@ -132,6 +146,8 @@ def run(args):
         writer = None
         for width in args.widths:
             for workload in workloads:
+                if args.density and workload == "forward":
+                    continue
                 for row in benchmark(args, width, workload):
                     if writer is None:
                         writer = csv.DictWriter(out, fieldnames=row.keys())
@@ -149,6 +165,7 @@ if __name__ == "__main__":
     parser.add_argument("--widths", nargs="+", type=int, default=[64, 150, 321])
     parser.add_argument("--reps", type=int, default=11)
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--density", action="store_true", help="Sweep neighbor counts for compiled forces at 432 atoms")
     args = parser.parse_args()
     if args.reps < 1 or any(width <= 3 for width in args.widths):
         parser.error("Use positive repetitions and hidden widths above the three input features")

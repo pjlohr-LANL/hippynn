@@ -76,3 +76,18 @@ Use a fresh process for the second run to reverse policy order. For a shorter ch
 - Timings are synchronized medians in milliseconds over 11 calls after three warmups, with the pair cache cleared each time. Compare orders within a row. `postmix` and `premix` force both layers. `post_pre` forces postmix in the first layer and premix in the hidden layer. `pre_post` does the reverse. For automatic selection, `first` and `hidden` report the eager cache choices or the predicted compiled choices from the pinned pair costs.
 - `auto_over_best` divides automatic time by the fastest forced time. Flag ratios above 1.10 that reproduce in both runs. Check which layer changes and whether the winner changes between forward and forces. The runner checks every policy against eager postmix on the same tree and stops for nonfinite results or relative L2 error at or above 1e-4.
 - For approved sharing, keep each run in its own results directory with the two scheduler CSVs, `device.json` and the corresponding `tree-ids.txt`. Keep logs private. The original `compare.py` expects the original four CSVs.
+
+## Neighbor density at fixed batch size
+
+Use the same pinned trees for both runs. The `density` study keeps 12 systems of 36 atoms each (432 atoms total) on a 4 × 3 × 3 grid. Only the grid spacing changes across the 16 densities. The species, coordinate perturbations, model weights and cutoff stay fixed for each workload. The densest case matches the original scheduler study.
+
+```bash
+BENCHMARK_GPU=mi250x bash hippynn-bench/benchmarks/mi250x/run.sh trees density-1 density
+BENCHMARK_GPU=mi250x bash hippynn-bench/benchmarks/mi250x/run.sh trees density-2 density --reverse
+```
+
+The second run reverses tree, policy and density order. Each of `density-base3.csv` and `density-kernel3.csv` contains 144 rows per run covering 64, 150 and 321 features and the three force workloads above. All timed cases use the compiled network. The same eager postmix reference, backward checks and recompilation checks apply. The runner also verifies the atom and directed pair counts at the network input.
+
+Match runs by tree, width, workload and spacing. Sort by `neighbors`, the number of directed pairs per atom (about 4.17 to 35). The two forced schedules keep first-layer postmix. A `post_pre_over_postmix` below 1 favors hidden-layer premix and above 1 favors hidden-layer postmix. Report where the winner changes between adjacent densities, including any disagreements between runs. Compare `auto_over_best` separately.
+
+For approved sharing, save each run under its own results directory with the two density CSVs, `device.json` and `tree-ids.txt`. Keep raw logs private.

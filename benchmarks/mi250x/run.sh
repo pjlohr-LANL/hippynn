@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run within an existing, approved allocation. This script submits no jobs.
 set -euo pipefail
-if [[ $# != 2 && ${3:-} != scheduler ]]; then
-    echo "Usage: bash run.sh TREES NEW_RESULTS_DIRECTORY [scheduler [--widths 150] [--reverse]]" >&2
+if [[ $# != 2 && ${3:-} != scheduler && ${3:-} != density ]]; then
+    echo "Usage: bash run.sh TREES NEW_RESULTS_DIRECTORY [scheduler|density [--widths 150] [--reverse]]" >&2
     exit 2
 fi
 kit=$(cd "$(dirname "$0")" && pwd)
@@ -25,11 +25,21 @@ tree() {
 initial_path=${PYTHONPATH:-}
 tree pr2
 python "$kit/check_device.py" "$out/device.json"
-if [[ ${3:-} == scheduler ]]; then
+if [[ $# -gt 2 ]]; then
+    study=$3
     shift 3
-    for version in base3 kernel3; do
+    versions=(base3 kernel3)
+    if [[ $study == density ]]; then
+        for arg in "$@"; do
+            if [[ $arg == --reverse ]]; then
+                versions=(kernel3 base3)
+            fi
+        done
+        set -- --density "$@"
+    fi
+    for version in "${versions[@]}"; do
         tree "$version"
-        python "$kit/scheduler.py" cuda "$out/scheduler-$version.csv" "$@"
+        python "$kit/scheduler.py" cuda "$out/$study-$version.csv" "$@"
     done
     exit 0
 fi
