@@ -211,6 +211,14 @@ def test_fssh_signed_gap(monkeypatch, predictors, tmp_path):
         torch.testing.assert_close(mol.nac[0, 1], expected)
         torch.testing.assert_close(mol.nac_dot, expected.sum(dim=(1, 2)))
         torch.testing.assert_close(mol.force, torch.stack((out["F"][1][0], out["F"][2][1])))
+    # Only the second trajectory reaches an exact degeneracy.
+    r[1].zero_()
+    surface._compute_electronic_structure(mol, {})
+    assert mol.cis_converged.tolist() == [True, False]
+    assert surface.esdriver.notconverged.tolist() == [False, True]
+    torch.testing.assert_close(mol.nac[0, 1][0], expected[0])
+    assert mol.nac_dot[1] == 0
+    torch.testing.assert_close(surface.previous_nac[0, 1], expected)
     mol.species = z.flip(1)
     with pytest.raises(ValueError, match="species order"):
         surface._compute_electronic_structure(mol, {})

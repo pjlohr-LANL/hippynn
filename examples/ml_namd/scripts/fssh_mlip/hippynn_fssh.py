@@ -172,7 +172,7 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
             return mol.velocities
         return super().initialize_velocity(mol, vel_com=vel_com)
 
-    def _phase_match(self, nac):
+    def _phase_match(self, nac, valid):
         """Fix the arbitrary per-state sign of the coupling vectors against the previous step.
 
         GPU-VECTORIZED (bit-identical to the former per-molecule Python argmax loop; unit-verified
@@ -203,7 +203,9 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
         for pidx, (i, j) in enumerate(pk):
             v = nac[i, j]
             v.mul_(signs[:, pidx].reshape(M, *([1] * (v.dim() - 1))))
-        self.previous_nac = {k: v.detach().clone() for k, v in nac.items()}
+        # A failed trajectory has no new phase information.
+        self.previous_nac = {k: torch.where(valid[:, None, None], v.detach(), self.previous_nac[k])
+                             for k, v in nac.items()}
         return nac
 
     def _compute_electronic_structure(self, mol, learned_parameters, **kwargs):
@@ -211,8 +213,7 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
 
         Shapes: ``n`` molecules, ``a`` atoms. Fills per-state energies/forces, the active-state force,
         total energies, and the phase-matched NAC vectors + their time-derivative coupling
-        (``mol.nac_dot``). SCF/CIS convergence flags are forced all-converged because the MLIP never
-        runs SCF/CIS (so the master's gap_stop still fires on the S0-S1 gap).
+        (``mol.nac_dot``). Use PySEQM's failure flags for trajectories with undefined couplings.
         """
         del learned_parameters, kwargs
         self._setup_states(mol)
@@ -223,10 +224,6 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
         )
         self._validated_species = mol.species
         dev, dtype, (n, a) = mol.coordinates.device, mol.coordinates.dtype, mol.coordinates.shape[:2]
-        # Option B (matched termination): MLIP never runs SCF/CIS, so give master batch-shaped
-        # all-converged flags -> failed is all-False (batch), gap_stop fires on the S0-S1 gap.
-        mol.cis_converged = torch.ones(n, dtype=torch.bool, device=dev)
-        self.esdriver.notconverged = torch.zeros(n, dtype=torch.bool, device=dev)
         E = {s: torch.as_tensor(pred["E_abs"][s], dtype=dtype, device=dev) for s in self.model_states}
         e0 = E.get(0, E[self.labels[0]])  # ground-state energy (S0 if present, else the lowest label)
         cis = torch.stack([E[s] - e0 for s in self.labels], 1)  # excitation energies (n, n_excited)
@@ -246,6 +243,7 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
             None,
         )
         nac = {}
+        valid = torch.ones(n, dtype=torch.bool, device=dev)
         for i, j in self._full_nac_pair_keys:
             si, sj, name = self.labels[i], self.labels[j], f"{self.labels[i]}{self.labels[j]}"
             # PySEQM convention (seqm_functions/nac.py:452-453): nac = coupling / (E_j - E_i),
@@ -255,8 +253,15 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
             gap = pred.get("gap_pair", {}).get(name)
             if gap is None:
                 gap = pred["sE"][sj] - pred["sE"][si]
-            nac[i, j] = (pred["dENACR"][name] / gap[:, None]).reshape(n, a, 3).to(device=dev, dtype=dtype)
-        mol.nac = self._phase_match(nac)
+            usable = torch.isfinite(gap) & (gap != 0)
+            coupling = pred["dENACR"][name] / gap.masked_fill(~usable, 1)[:, None]
+            nac[i, j] = coupling.reshape(n, a, 3).to(device=dev, dtype=dtype)
+            valid &= usable & torch.isfinite(nac[i, j]).all(dim=(1, 2))
+        mol.cis_converged = valid
+        self.esdriver.notconverged = ~valid
+        for value in nac.values():
+            value.masked_fill_(~valid[:, None, None], 0)
+        mol.nac = self._phase_match(nac, valid)
         mol.nac_dot = self._nac_dot_from_vectors(mol, mol.nac)
         self._cache_new = {"energies": cis, "ground_energy": e0, "nac_vec": mol.nac, "nac_dot": mol.nac_dot}
         return cis

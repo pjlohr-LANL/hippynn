@@ -73,6 +73,31 @@ def _require(name):
     return val
 
 
+def _check_frozen_a(reference, Z, R, sE, F, device, dtype):
+    """Check the actual generated inputs against the saved force nodes, one frame at a time."""
+    frames = {0} | {np.abs(sE[j] - sE[i]).argmin() for i, j in PAIRS}
+    for k in sorted(frames):
+        z = torch.as_tensor(Z[k:k+1], dtype=torch.long, device=device)
+        r = torch.as_tensor(R[k:k+1], dtype=dtype, device=device)
+        out = reference(z, r.requires_grad_(True))
+        ref = {node.db_name: x.detach().cpu().double().numpy()[0]
+               for node, x in zip(reference.nodes_to_compute, out, strict=True)}
+        del out
+
+        def check(name, actual, expected):
+            np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4, equal_nan=False,
+                                       err_msg=f"Frozen Model A frame {k}, {name}")
+
+        for s in F:
+            check(f"F{s}", F[s][k], ref[f"F{s}"])
+        for i, j in PAIRS:
+            gap = sE[j][k] - sE[i][k]
+            expected = ref[f"sE{j}"] - ref[f"sE{i}"]
+            check(f"GAP{i}{j}", gap, expected)
+            check(f"GAP{i}{j} sign", np.sign(gap), np.sign(expected))
+            check(f"GDV{i}{j}", F[i][k] - F[j][k], ref[f"F{i}"] - ref[f"F{j}"])
+
+
 def main():
     ap = argparse.ArgumentParser(description="genA: write Model-A-predicted GDV/GAP for Model B training.")
     ap.add_argument("--tautomer", required=True, choices=["enol", "keto", "cpp9"])
@@ -85,7 +110,6 @@ def main():
     MODEL = _require("MODELA_DIR")
     DATA = _require("DATA_DIR")
     OUT = _require("MODELB_OUT")
-    os.makedirs(OUT, exist_ok=True)
     states = sorted({s for p in PAIRS for s in p})   # {1,2,3} for {12,13,23}
     print(f"[genA] TRAIN={TRAIN}\n[genA] MODELA_DIR={MODEL}\n[genA] DATA_DIR={DATA}\n[genA] MODELB_OUT={OUT}", flush=True)
 
@@ -149,6 +173,20 @@ def main():
         del out
         print(f"  frames {c}-{e}", flush=True)
 
+    if t == "cpp9":
+        from hippynn import custom_kernels
+
+        reference = GraphModule([Zn, Rn], enodes + fnodes).to(dev).eval()
+        schedule = settings.INTERACTION_SCHEDULE
+        try:
+            settings.INTERACTION_SCHEDULE = "postmix"
+            custom_kernels.clear_caches()
+            _check_frozen_a(reference, Z, R, sE, F, dev, fdtype)
+        finally:
+            settings.INTERACTION_SCHEDULE = schedule
+            custom_kernels.clear_caches()
+
+    os.makedirs(OUT, exist_ok=True)
     for i, j in PAIRS:
         agdv = (F[i].astype(np.float64) - F[j].astype(np.float64)).reshape(N, -1).astype(np.float32)
         gap = (sE[j].astype(np.float64) - sE[i].astype(np.float64))
