@@ -1,0 +1,13 @@
+{
+  "target": "mi250x",
+  "name": "AMD Instinct MI250X",
+  "architecture": "gfx90a",
+  "memory_bytes": 68702699520,
+  "multiprocessors": 110,
+  "visible_devices": 1,
+  "pytorch": "2.15.0+rocm7.14",
+  "triton": "3.9.0",
+  "rocm": "7.14.60850",
+  "cuda": null,
+  "matmul_precision": "highest"
+}
