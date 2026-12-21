@@ -22,10 +22,11 @@ atomic adds. If k takes only a few values, there is less to gain from sharing th
 Then we can use pair_products_kernel, which doesn't need the pairs sorted by atom.
 
 The table and its gradient have to fit in the registers of one program. For larger
-tables we can split the feature dimension with triton_tiled. Otherwise we use
-the active indexmul for large tables and other floating point types.
+tables we time splitting the feature dimension against the active indexmul.
+Other floating point types use indexmul.
 """
 
+from functools import partial
 from itertools import product
 
 import torch
@@ -33,7 +34,9 @@ from torch import Tensor
 import triton
 import triton.language as tl
 
+from ... import custom_kernels, settings
 from .. import indexmul_operations
+from ..interaction_sums import _time_schedules, _wide_cache
 from ..registry import PremixKernels
 from ..utils import _lock_device, csr_pointers_cached, register_autotuner, register_product_sums_autograd, tuning_parameters
 
@@ -226,6 +229,7 @@ def pair_products(
     compute: list[bool],
     rows: Tensor,
     n_rows: int,
+    tiled: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """
     Compute the sums indicated by ``compute``, in the order given above.
@@ -238,7 +242,36 @@ def pair_products(
     :param compute: whether to compute Q, X and M
     :param rows: (n_pairs,) index tensor indicating the row of the table for each pair
     :param n_rows: number of rows of the table, including those with no pairs
+    :param tiled: force tiling for wide tables instead of timing both implementations
     """
+    _, n_left, n_right = _output_shapes(table, left, right, rows, n_rows)[0]
+    if not rows.numel() or not n_left or not n_right or _supported(n_left, n_right):
+        return _grouped_products(table, left, right, compute, rows, n_rows)
+    return _wide_products(table, left, right, compute, rows, n_rows, tiled)
+
+
+def _wide_products(table, left, right, compute, rows, n_rows, tiled):
+    # Time at execution, never while tracing. A new pair count can select
+    # another cached implementation without recompiling the graph.
+    args = table, left, right, compute, rows, n_rows
+    if tiled:
+        return _tiled_products(*args)
+    _, n_left, n_right = _output_shapes(table, left, right, rows, n_rows)[0]
+    degree = (rows.shape[0] + n_rows - 1) // n_rows
+    key = (
+        rows.device, rows.dtype, n_left, n_right, tuple(compute), n_rows.bit_length() // 4,
+        degree.bit_length(), custom_kernels.indexmul, settings.TRITON_AUTOTUNE,
+    )
+    kernel = _wide_cache.get(key)
+    if kernel is None:
+        if torch.cuda.current_stream(rows.device).is_capturing():
+            return _indexmul_products(*args)
+        kernel = _time_schedules(args, rows.device, _indexmul_products, _tiled_products)
+        _wide_cache[key] = kernel
+    return kernel(*args)
+
+
+def _grouped_products(table, left, right, compute, rows, n_rows):
     ref = left if right is None else right
     shapes = _output_shapes(table, left, right, rows, n_rows)
     outputs = [ref.new_empty(shape if c else (0,)) for c, shape in zip(compute, shapes, strict=True)]
@@ -266,7 +299,7 @@ def pair_products(
 
 
 @pair_products.register_fake
-def _empty_products(table, left, right, compute, rows, n_rows):
+def _empty_products(table, left, right, compute, rows, n_rows, tiled):
     ref = left if right is None else right
     shapes = _output_shapes(table, left, right, rows, n_rows)
     return tuple(ref.new_empty(shape if c else (0,)) for c, shape in zip(compute, shapes, strict=True))
@@ -282,44 +315,55 @@ def _supported(n_left, n_right, *operands):
     return left * right <= _MAX_TABLE and all(t.is_cuda and t.dtype == torch.float32 for t in operands)
 
 
-def mixmsg(sense, premixed, pair_second):
-    """See :func:`hippynn.custom_kernels.indexmul_operations.mixmsg`."""
-    indexmul_operations._check_mixmsg(sense, premixed, pair_second)
-    if not _supported(*premixed.shape[1:], sense, premixed):
-        return indexmul_operations.mixmsg(sense, premixed, pair_second)
-    return pair_products(premixed, sense, None, [False, False, True], pair_second, premixed.shape[0])[2]
+def _indexmul_products(table, left, right, compute, rows, n_rows):
+    """The same products as the grouped kernel, including the two sums needed in backward."""
+    ref = left if right is None else right
+    return (
+        indexmul_operations.angsum(left, right, rows, n_rows) if compute[0] else ref.new_empty(0),
+        indexmul_operations.angdot(table, right, rows) if compute[1] else ref.new_empty(0),
+        indexmul_operations.mixmsg(left, table, rows) if compute[2] else ref.new_empty(0),
+    )
 
 
-def angsum(angular, messages, pair_first, n_atoms):
-    """See :func:`hippynn.custom_kernels.indexmul_operations.angsum`."""
-    indexmul_operations._check_angsum(angular, messages, pair_first, n_atoms)
-    if not _supported(angular.shape[1], messages.shape[1], angular, messages):
-        return indexmul_operations.angsum(angular, messages, pair_first, n_atoms)
-    return pair_products(None, angular, messages, [True, False, False], pair_first, n_atoms)[0]
-
-
-def _by_feature(kernel, left, features, *args):
-    """Split only the independent feature dimension. Autograd adds the gradients for left."""
-    n_left = left.shape[1]
-    if _supported(n_left, features.shape[-1]) or not _supported(n_left, 1, left, features):
-        return kernel(left, features, *args)
-
-    # The forward and backward passes must both fit, even for the last partial tile.
+def _tiled_products(table, left, right, compute, rows, n_rows):
+    _, n_left, n_right = _output_shapes(table, left, right, rows, n_rows)[0]
     left_block, _ = _row_blocks(n_left, 1, True, True)
     width = _MAX_TABLE // left_block
-    tiles = features.split(width, dim=-1)
-    return torch.cat([kernel(left, tile, *args) for tile in tiles], dim=-1)
+    parts = []
+    for start in range(0, n_right, width):
+        q = None if table is None else table[..., start:start + width]
+        m = None if right is None else right[..., start:start + width]
+        parts.append(_grouped_products(q, left, m, compute, rows, n_rows))
+    # Q and M have independent feature columns. X sums over those columns.
+    tables, lefts, rights = zip(*parts, strict=True)
+    return (
+        torch.cat(tables, dim=-1) if compute[0] else tables[0],
+        sum(lefts[1:], lefts[0]) if compute[1] else lefts[0],
+        torch.cat(rights, dim=-1) if compute[2] else rights[0],
+    )
 
 
-def tiled_mixmsg(sense, premixed, pair_second):
+def _use_grouped(left, features, tiled):
+    auto = settings.USE_PREMIX_KERNELS in ("auto", True) and settings.TRITON_AUTOTUNE != "off"
+    width = 1 if tiled or auto else features.shape[-1]
+    return _supported(left.shape[1], width, left, features)
+
+
+def mixmsg(sense, premixed, pair_second, *, tiled=False):
+    """See :func:`hippynn.custom_kernels.indexmul_operations.mixmsg`."""
     indexmul_operations._check_mixmsg(sense, premixed, pair_second)
-    return _by_feature(mixmsg, sense, premixed, pair_second)
+    if not _use_grouped(sense, premixed, tiled):
+        return indexmul_operations.mixmsg(sense, premixed, pair_second)
+    return pair_products(premixed, sense, None, [False, False, True], pair_second, premixed.shape[0], tiled)[2]
 
 
-def tiled_angsum(angular, messages, pair_first, n_atoms):
+def angsum(angular, messages, pair_first, n_atoms, *, tiled=False):
+    """See :func:`hippynn.custom_kernels.indexmul_operations.angsum`."""
     indexmul_operations._check_angsum(angular, messages, pair_first, n_atoms)
-    return _by_feature(angsum, angular, messages, pair_first, n_atoms)
+    if not _use_grouped(angular, messages, tiled):
+        return indexmul_operations.angsum(angular, messages, pair_first, n_atoms)
+    return pair_products(None, angular, messages, [True, False, False], pair_first, n_atoms, tiled)[0]
 
 
 triton_premix_kernels = PremixKernels("triton", mixmsg, angsum)
-triton_tiled_premix_kernels = PremixKernels("triton_tiled", tiled_mixmsg, tiled_angsum)
+triton_tiled_premix_kernels = PremixKernels("triton_tiled", partial(mixmsg, tiled=True), partial(angsum, tiled=True))

@@ -69,12 +69,13 @@ def premix(sense, features, weights, pair_first, pair_second, angular=None, spec
 
 
 _schedule_cache = {}
+_wide_cache = {}
 
 
 @torch.no_grad()
-def _time_schedules(args, device):
-    """Choose the faster order, or the other order if one runs out of memory during timing."""
-    timings = {premix: [], postmix: []}
+def _time_schedules(args, device, first, second):
+    """Choose the faster implementation, keeping the other if one runs out of memory."""
+    timings = {first: [], second: []}
     for run in range(4):
         for schedule, times in timings.items():
             start = perf_counter()
@@ -90,7 +91,7 @@ def _time_schedules(args, device):
                 with _DEVICE_CONTEXT_LOCK:
                     for tuner in _triton_autotuners:
                         tuner.nargs = None
-                other = postmix if schedule is premix else premix
+                other = second if schedule is first else first
                 warnings.warn(
                     f"Ran out of memory timing {schedule.__name__}. Using {other.__name__} instead.\n{error}",
                     RuntimeWarning,
@@ -167,7 +168,7 @@ def _select_schedule(sense, features, weights, pair_first, pair_second, angular,
         return postmix
 
     args = sense, features, weights, pair_first, pair_second, angular, species
-    return _time_schedules(args, features.device)
+    return _time_schedules(args, features.device, premix, postmix)
 
 
 def _schedule_key(sense, features, weights, angular, species):

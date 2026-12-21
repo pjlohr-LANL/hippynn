@@ -414,18 +414,24 @@ them once for each atom and multiply them by the sensitivities of many pairs at 
 pass we also compute both derivatives in a single call. As with the other kernels, the derivatives
 have the same form as the original sums, so we use the same kernels when training to forces.
 
-The dedicated kernels support single precision and tables of up to 4,096 values per atom. We round each
-dimension up to a power of two. On NVIDIA GPUs we also allow for a minimum reduction width of 16 in
-the forward and backward passes. Larger tables and other floating point types use indexmul, as if you
-had set ``USE_PREMIX_KERNELS`` to ``"pytorch"``.
+The dedicated kernels handle up to 4,096 single precision values per atom at a time.
+We round each dimension up to a power of two and allow for a minimum reduction width
+of 16 on NVIDIA GPUs. For wider tables we can split the features into tiles. For
+example, with 20 sensitivities and 150 features, ``mixmsg`` uses tiles of 128 and 22
+features. Other floating point types and tables too large for even one feature use
+indexmul. Scalar HIP-NN uses ``featsum``, which handles its own feature blocks.
 
-Set ``USE_PREMIX_KERNELS`` to ``"triton_tiled"`` to split wide tables along the feature
-dimension in ``mixmsg`` and ``angsum``. The tile width depends on the number of radial
-sensitivities or angular components after padding. For example, with 32 sensitivities
-and 320 features, ``mixmsg`` uses tiles of 128, 128 and 64 features. If a single feature
-cannot fit, we still use indexmul. Splitting adds copies and kernel launches, so
-automatic selection leaves it off. Scalar HIP-NN uses ``featsum``, which handles its
-own feature blocks.
+By default we time the tiled calculation, including copies and combining the results,
+against indexmul on the first call for a wide table. We cache the faster choice for
+each device, operation, table shape and range of atom and neighbor counts. We time
+the derivatives separately. This works inside ``torch.compile`` because we time the
+operations when the graph runs. Warm up before CUDA graph capture, since we use
+indexmul for an untimed wide table during capture.
+
+To skip this comparison, set ``USE_PREMIX_KERNELS`` to ``"triton_tiled"`` to split wide
+tables or ``"triton"`` to use indexmul for them. With ``TRITON_AUTOTUNE="off"``,
+automatic selection uses indexmul for wide tables. Setting ``USE_PREMIX_KERNELS`` to
+``"pytorch"`` uses indexmul for all table sizes.
 
 Both implementations require one int32 or int64 index per pair on the same device as the floating point
 operands. The operands must have the same dtype. Callers must supply in-range atom indices. Checking the

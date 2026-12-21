@@ -1,5 +1,7 @@
 """Check triton dispatch and tile selection without launching a GPU kernel."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -81,30 +83,54 @@ def test_row_dot_widths(premix, monkeypatch):
 
 
 def test_wide_features(premix, monkeypatch):
-    """Both operations split the feature axis according to the padded table shape."""
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
+    """Time only wide tables, once per operation and size bucket, with no GPU launches."""
     widths = []
 
     def record(table, left, right, compute, rows, n_rows):
         widths.append((table if right is None else right).shape[-1])
-        return premix._empty_products(table, left, right, compute, rows, n_rows)
+        return premix._empty_products(table, left, right, compute, rows, n_rows, True)
 
-    monkeypatch.setattr(premix, "pair_products", record)
+    # Use CPU tensors and keep the same table size limit as the GPU kernels.
+    supported = premix._supported
+
+    def cpu_supported(n_left, n_right, *operands):
+        return supported(n_left, n_right) and all(t.dtype == torch.float32 for t in operands)
+
+    monkeypatch.setattr(premix, "_supported", cpu_supported)
+    timer = Mock(return_value=premix._tiled_products)
+    stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(premix, "_time_schedules", timer)
+    monkeypatch.setattr(premix, "_wide_cache", {})
+    monkeypatch.setattr(premix, "pair_products", premix._wide_products)
+    monkeypatch.setattr(premix, "_grouped_products", record)
     monkeypatch.setattr(premix.indexmul_operations, "mixmsg", lambda *_: None)
-    with FakeTensorMode():
-        rows = torch.arange(7, device="cuda") % 5
-        sense = torch.empty(7, 20, device="cuda")
-        table = torch.empty(5, 20, 321, device="cuda")
-        assert premix.mixmsg(sense, table, rows) is None
-        assert premix.tiled_mixmsg(sense.double(), table.double(), rows) is None
-        messages = premix.tiled_mixmsg(sense, table, rows)
-        assert messages.shape == (7, 321)
-        assert widths == [128, 128, 65]
-        widths.clear()
-        angular = torch.empty(7, 16, device="cuda")
-        assert premix.tiled_angsum(angular, messages, rows, 5).shape == (5, 16, 321)
-        assert widths == [256, 65]
+    monkeypatch.setattr(premix.settings, "USE_PREMIX_KERNELS", "auto")
+    monkeypatch.setattr(premix.settings, "TRITON_AUTOTUNE", "fast")
+    rows = torch.arange(7) % 5
+    sense = torch.empty(7, 20, dtype=torch.float32)
+    table = torch.empty(5, 20, 321, dtype=torch.float32)
+    assert premix.mixmsg(sense.double(), table.double(), rows) is None
+    stream.is_capturing.return_value = True
+    assert premix.mixmsg(sense, table, rows) is None
+    timer.assert_not_called()
+    stream.is_capturing.return_value = False
+    messages = premix.mixmsg(sense, table, rows)
+    assert messages.shape == (7, 321)
+    assert widths == [128, 128, 65]
+    premix.mixmsg(sense[:-1], table, rows[:-1])
+    assert timer.call_count == 1
+
+    timer.return_value = premix._indexmul_products
+    assert premix.mixmsg(sense, table[..., :150], rows) is None
+    assert timer.call_count == 2
+    premix.settings.TRITON_AUTOTUNE = "off"
+    assert premix.mixmsg(sense, table, rows) is None
+    angular = torch.empty(7, 16, dtype=torch.float32)
+    result = premix.triton_tiled_premix_kernels.angsum(angular, messages, rows, 5)
+    assert result.shape == (5, 16, 321)
+    assert widths[-2:] == [256, 65]
+    assert timer.call_count == 2
 
 
 @pytest.mark.parametrize("level", ["off", "fast", "moderate", "full"])

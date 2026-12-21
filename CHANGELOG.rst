@@ -128,8 +128,8 @@ New Features:
   Inside ``torch.compile``, these two compare the cost for each pair rather than timing both orders.
 - Added triton kernels for ``custom_kernels.mixmsg`` and ``custom_kernels.angsum``, used in the premix calculation.
   They load the premixed features once for each atom rather than for each pair, and compute both derivatives
-  together in the backwards pass. Set ``USE_PREMIX_KERNELS`` to ``"triton_tiled"`` to split wide tables
-  along the feature dimension, or ``"pytorch"`` to use indexmul as before.
+  together in the backwards pass. For wide tables we automatically time splitting the features
+  into tiles against using indexmul and cache the faster choice.
 - In the first interaction layer of HIP-NN-TS and HIP-HOP-NN, we now use the species to skip the zeros of the one-hot
   input features in the ``"postmix"`` sum.
 - Added ``TRITON_AUTOTUNE`` to control how many configurations to try for the triton

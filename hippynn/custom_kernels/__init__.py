@@ -23,8 +23,9 @@ for envsum, sensesum and featsum. Set ``USE_INDEXMUL_KERNELS`` to ``"sparse"`` t
 sparse pytorch matrix multiplication for indexmul. For tensor_envsum we prefer ``"triton_indexmul"``
 when available. Set ``USE_TENSOR_ENV_KERNELS`` to ``"envsum"`` to use the ordinary envsum.
 Set ``USE_PREMIX_KERNELS`` to ``"pytorch"`` to use the active indexmul for mixmsg and angsum.
-Set it to ``"triton_tiled"`` to split wide float32 tables along the feature dimension
-in mixmsg and angsum. Automatic selection keeps the single-call implementation.
+For wide float32 GPU tables, automatic selection times feature tiling against indexmul.
+Set ``USE_PREMIX_KERNELS`` to ``"triton_tiled"`` to force tiling or ``"triton"`` to keep
+the single-call implementation with indexmul for wide tables.
 
 For more information, see :doc:`/user_guide/ckernels`
 
@@ -53,7 +54,7 @@ from . import indexmul_operations  # Registers envsum, sensesum, featsum, mixmsg
 from .tensor_env import tensor_env_pytorch
 from .polynomials import polynomials_pytorch
 from .polynomials.autograd_wrapper import clear_polynomial_cache as _clear_polynomial_cache
-from .interaction_sums import interaction_sum, _schedule_cache
+from .interaction_sums import interaction_sum, _schedule_cache, _wide_cache
 from . import utils
 
 
@@ -242,6 +243,7 @@ def clear_caches():
     with utils._DEVICE_CONTEXT_LOCK:
         utils.clear_pair_cache()
         _schedule_cache.clear()
+        _wide_cache.clear()
         _clear_polynomial_cache()
         for tuner in utils._triton_autotuners:
             tuner.cache.clear()
