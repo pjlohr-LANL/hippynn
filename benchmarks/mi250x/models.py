@@ -14,7 +14,7 @@ from hippynn.graphs import GraphModule, inputs, networks, targets, excited
 from hippynn.layers.excited import multistate_forces
 
 
-def make_case(kind, width, mode, spacing, batch, device):
+def make_model(kind, width, mode, device):
     torch.manual_seed(73)
     z, r = inputs.SpeciesNode("Z"), inputs.PositionsNode("R")
     r.requires_grad = True
@@ -24,25 +24,35 @@ def make_case(kind, width, mode, spacing, batch, device):
     n = 1 if mode == "ground" else 4
     e = targets.HEnergyNode("E", net, module_kwargs=dict(n_target=n))
     outputs = [e.main_output]
-    if n > 1:
+    if mode in ("selected", "all"):
         q = targets.HChargeNode("Q", net, module_kwargs=dict(n_target=n))
         pairs = [(1, 3), (2, 3)] if mode == "selected" else None
         outputs.append(excited.NACRMultiStateNode("C", (q, r, e),
                        module_kwargs=dict(n_target=n, pairs=pairs, create_graph=False)))
     graph = GraphModule([z, r], outputs).float().to(device).eval()
-    species = torch.tensor([[6, 8, 1, 1] * 3]).repeat(batch, 1).to(device)
-    grid = torch.cartesian_prod(torch.arange(3), torch.arange(2), torch.arange(2)).float()
-    xyz = spacing * grid + 0.02 * torch.randn(batch, 12, 3, generator=torch.Generator().manual_seed(900))
-    pairs = int(((torch.cdist(xyz, xyz) < 4.) & (torch.cdist(xyz, xyz) > 0.)).sum())
+    return graph, graph.get_module(net)
+
+
+def make_case(kind, width, mode, spacing, batch, device, *, graph=None, grid_shape=(3, 2, 2)):
+    if graph is None:
+        graph, _ = make_model(kind, width, mode, device)
+    grid = torch.cartesian_prod(*(torch.arange(n) for n in grid_shape)).float()
+    species = torch.tensor([[6, 8, 1, 1] * (len(grid) // 4)]).repeat(batch, 1).to(device)
+    xyz = spacing * grid + 0.02 * torch.randn(batch, len(grid), 3, generator=torch.Generator().manual_seed(900))
+    dist = torch.cdist(xyz, xyz, compute_mode="donot_use_mm_for_euclid_dist")
+    pairs = int(((dist < 4.) & (dist > 0.)).sum())
     xyz = xyz.to(device)
 
-    def step():
+    def step(forward_only=False):
+        if forward_only:
+            with torch.no_grad():
+                return graph(species, xyz.detach())
         coords = xyz.detach().requires_grad_()
         energy, *coupling = graph(species, coords)
         if mode == "ground":
             forces = -torch.autograd.grad(energy.sum(), coords)[0]
         else:
-            states = [3, 1] if mode == "selected" else None
+            states = None if mode == "all" else [3, 1]
             forces = multistate_forces(energy, coords, states=states, create_graph=False)
             if mode == "all":
                 forces = forces[:, [3, 1]]

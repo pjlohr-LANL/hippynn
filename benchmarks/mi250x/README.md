@@ -58,3 +58,21 @@ For approved result sharing, use a unique `benchmarks/mi250x/results/<gpu>/<run-
 - **JSON** files contain timing samples. **NPZ** files hold energies, forces and gap-weighted couplings. Inspect any nonfinite result or relative L2 error at or above 1e-4 before interpreting speed. Repeat marginal results with the variant order reversed.
 
 Whole-model cases cover scalar HIP-NN, vector, quadrupole and HIP-HOP networks with two interaction layers and 20 sensitivities. Batches contain 4 or 32 systems of 12 atoms. Extra quadrupole cases cover sparse neighbors. Keep generated trees and raw results outside the repository.
+
+## Follow-up for premix and postmix scheduling
+
+Use the same prepared trees and allocation as above. The optional `scheduler` command runs only this study. It writes `device.json`, `scheduler-base3.csv` and `scheduler-kernel3.csv`. The first tree has selected derivatives and the second adds grouped premix kernels. Both exclude the first-layer species patch so the order comparison is independent of that change.
+
+```bash
+BENCHMARK_GPU=mi250x bash hippynn-bench/benchmarks/mi250x/run.sh trees schedule-1 scheduler
+BENCHMARK_GPU=mi250x bash hippynn-bench/benchmarks/mi250x/run.sh trees schedule-2 scheduler --reverse
+```
+
+Use a fresh process for the second run to reverse policy order. For a shorter check, add `--widths 150` to each command. Use `BENCHMARK_GPU=a100` on an A100. The original two-argument driver still runs the original suite.
+
+- Each full CSV has 96 rows. Two-layer HIP-NN-Quad models use 64, 150 and 321 features. The first two cases change neighbor density at 384 atoms. A smaller batch and a denser 36-atom system exercise different atom counts and up to 35 neighbors per atom.
+- `forward` evaluates ground-state energy without gradients. `ground` adds forces. `excited` computes four energies and forces for states 3 and 1. `excited_couplings` also computes gap-weighted charge couplings for pairs (1, 3) and (2, 3). State indices start at zero. Model parameters are frozen.
+- Compiled runs use Inductor with a full dynamic graph for the HIP-NN-Quad network including both interaction sums. Pair finding, output heads and calls to autograd remain eager and are included in the timings. A hook outside the timing loop checks that the compiled network backward executes once, twice or four times. The runner disables AOTAutograd buffer donation for retained graphs and fails on recompilation when input sizes change.
+- Timings are synchronized medians in milliseconds over 11 calls after three warmups, with the pair cache cleared each time. Compare orders within a row. `postmix` and `premix` force both layers. `post_pre` forces postmix in the first layer and premix in the hidden layer. `pre_post` does the reverse. For automatic selection, `first` and `hidden` report the eager cache choices or the predicted compiled choices from the pinned pair costs.
+- `auto_over_best` divides automatic time by the fastest forced time. Flag ratios above 1.10 that reproduce in both runs. Check which layer changes and whether the winner changes between forward and forces. The runner checks every policy against eager postmix on the same tree and stops for nonfinite results or relative L2 error at or above 1e-4.
+- For approved sharing, keep each run in its own results directory with the two scheduler CSVs, `device.json` and the corresponding `tree-ids.txt`. Keep logs private. The original `compare.py` expects the original four CSVs.
