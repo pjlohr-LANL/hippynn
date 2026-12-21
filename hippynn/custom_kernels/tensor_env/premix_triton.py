@@ -22,7 +22,8 @@ atomic adds. If k takes only a few values, there is less to gain from sharing th
 Then we can use pair_products_kernel, which doesn't need the pairs sorted by atom.
 
 The table and its gradient have to fit in the registers of one program. For larger
-layers and other floating point types we use the active indexmul instead.
+tables we can split the feature dimension with triton_tiled. Otherwise we use
+the active indexmul for large tables and other floating point types.
 """
 
 from itertools import product
@@ -297,4 +298,28 @@ def angsum(angular, messages, pair_first, n_atoms):
     return pair_products(None, angular, messages, [True, False, False], pair_first, n_atoms)[0]
 
 
+def _by_feature(kernel, left, features, *args):
+    """Split only the independent feature dimension. Autograd adds the gradients for left."""
+    n_left = left.shape[1]
+    if _supported(n_left, features.shape[-1]) or not _supported(n_left, 1, left, features):
+        return kernel(left, features, *args)
+
+    # The forward and backward passes must both fit, even for the last partial tile.
+    left_block, _ = _row_blocks(n_left, 1, True, True)
+    width = _MAX_TABLE // left_block
+    tiles = features.split(width, dim=-1)
+    return torch.cat([kernel(left, tile, *args) for tile in tiles], dim=-1)
+
+
+def tiled_mixmsg(sense, premixed, pair_second):
+    indexmul_operations._check_mixmsg(sense, premixed, pair_second)
+    return _by_feature(mixmsg, sense, premixed, pair_second)
+
+
+def tiled_angsum(angular, messages, pair_first, n_atoms):
+    indexmul_operations._check_angsum(angular, messages, pair_first, n_atoms)
+    return _by_feature(angsum, angular, messages, pair_first, n_atoms)
+
+
 triton_premix_kernels = PremixKernels("triton", mixmsg, angsum)
+triton_tiled_premix_kernels = PremixKernels("triton_tiled", tiled_mixmsg, tiled_angsum)

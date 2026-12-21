@@ -419,6 +419,14 @@ dimension up to a power of two. On NVIDIA GPUs we also allow for a minimum reduc
 the forward and backward passes. Larger tables and other floating point types use indexmul, as if you
 had set ``USE_PREMIX_KERNELS`` to ``"pytorch"``.
 
+Set ``USE_PREMIX_KERNELS`` to ``"triton_tiled"`` to split wide tables along the feature
+dimension in ``mixmsg`` and ``angsum``. The tile width depends on the number of radial
+sensitivities or angular components after padding. For example, with 32 sensitivities
+and 320 features, ``mixmsg`` uses tiles of 128, 128 and 64 features. If a single feature
+cannot fit, we still use indexmul. Splitting adds copies and kernel launches, so
+automatic selection leaves it off. Scalar HIP-NN uses ``featsum``, which handles its
+own feature blocks.
+
 Both implementations require one int32 or int64 index per pair on the same device as the floating point
 operands. The operands must have the same dtype. Callers must supply in-range atom indices. Checking the
 values of the indices during each call would require synchronizing with the GPU.

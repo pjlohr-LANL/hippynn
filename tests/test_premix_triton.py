@@ -80,6 +80,33 @@ def test_row_dot_widths(premix, monkeypatch):
     assert premix._supported(257, 4)
 
 
+def test_wide_features(premix, monkeypatch):
+    """Both operations split the feature axis according to the padded table shape."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    widths = []
+
+    def record(table, left, right, compute, rows, n_rows):
+        widths.append((table if right is None else right).shape[-1])
+        return premix._empty_products(table, left, right, compute, rows, n_rows)
+
+    monkeypatch.setattr(premix, "pair_products", record)
+    monkeypatch.setattr(premix.indexmul_operations, "mixmsg", lambda *_: None)
+    with FakeTensorMode():
+        rows = torch.arange(7, device="cuda") % 5
+        sense = torch.empty(7, 20, device="cuda")
+        table = torch.empty(5, 20, 321, device="cuda")
+        assert premix.mixmsg(sense, table, rows) is None
+        assert premix.tiled_mixmsg(sense.double(), table.double(), rows) is None
+        messages = premix.tiled_mixmsg(sense, table, rows)
+        assert messages.shape == (7, 321)
+        assert widths == [128, 128, 65]
+        widths.clear()
+        angular = torch.empty(7, 16, device="cuda")
+        assert premix.tiled_angsum(angular, messages, rows, 5).shape == (5, 16, 321)
+        assert widths == [256, 65]
+
+
 @pytest.mark.parametrize("level", ["off", "fast", "moderate", "full"])
 def test_table_dot_tiles(premix, monkeypatch, level):
     monkeypatch.setattr(premix, "_MIN_DOT_K", 16)

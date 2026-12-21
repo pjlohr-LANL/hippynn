@@ -130,11 +130,11 @@ def test_indexmul_shapes(kernel_settings, u, v, c, k, owner, backend, dtype, cho
 
 PREMIX_CASES = [
     pytest.param(name, marks=pytest.mark.skipif(name not in PremixKernels.get_available_implementations(), reason=f"{name} unavailable"))
-    for name in ("pytorch", "triton")
+    for name in ("pytorch", "triton", "triton_tiled")
 ]
 
 
-# The last layer is too large for the triton kernels, which should then use indexmul.
+# The last table needs several feature tiles with triton_tiled and falls back to indexmul with triton.
 @pytest.mark.parametrize("n_left,n_right", [(1, 5), (4, 120), (9, 37), (20, 120), (33, 130)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("implementation", PREMIX_CASES)
@@ -165,7 +165,7 @@ def test_premix_kernels(kernel_settings, implementation, dtype, n_left, n_right)
         second = torch.autograd.grad(sum(g.square().sum() for g in grads), (*args, weights))
         return [t.cpu().double() for t in (result, *first_only, *grads, *second)]
 
-    device = "cuda" if implementation == "triton" else "cpu"
+    device = "cpu" if implementation == "pytorch" else "cuda"
     reference = PremixKernels.get_implementation("pytorch")
     for op in ("mixmsg", "angsum"):
         actual = evaluate(PremixKernels.get_implementation(implementation), op, device, dtype)
@@ -175,7 +175,7 @@ def test_premix_kernels(kernel_settings, implementation, dtype, n_left, n_right)
 @pytest.mark.parametrize("implementation", PREMIX_CASES)
 def test_premix_kernels_without_pairs(implementation):
     kernels = PremixKernels.get_implementation(implementation)
-    device = "cuda" if implementation == "triton" else "cpu"
+    device = "cpu" if implementation == "pytorch" else "cuda"
     left, right, table = (torch.ones(shape, device=device, requires_grad=True) for shape in ((0, 4), (0, 8), (3, 4, 8)))
     rows = torch.zeros(0, dtype=torch.int64, device=device)
     assert kernels.mixmsg(left, table, rows).shape == (0, 8)
