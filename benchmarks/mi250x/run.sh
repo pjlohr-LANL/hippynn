@@ -16,26 +16,15 @@ export HIPPYNN_USE_CUSTOM_KERNELS=auto HIPPYNN_USE_PREMIX_KERNELS=auto
 export HIPPYNN_TRITON_AUTOTUNE=fast HIPPYNN_INTERACTION_SCHEDULE=auto
 export HIPPYNN_USE_INDEXMUL_KERNELS=auto HIPPYNN_USE_ENV_KERNELS=auto HIPPYNN_USE_TENSOR_ENV_KERNELS=auto
 export HIPPYNN_USE_POLYNOMIAL_KERNELS=auto
+# Keep the A100 FP32 comparison at full precision in every Python process.
+export NVIDIA_TF32_OVERRIDE=0 TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
 tree() {
     cd "$trees/$1"
     export PYTHONPATH="$PWD${initial_path:+:$initial_path}"
 }
 initial_path=${PYTHONPATH:-}
 tree pr2
-python - <<'PY'
-import torch, triton, hippynn
-from pathlib import Path
-from hippynn import custom_kernels as ck
-from hippynn.custom_kernels.registry import PremixKernels
-assert Path(hippynn.__file__).resolve().is_relative_to(Path.cwd())
-assert torch.version.hip and torch.cuda.is_available(), "ROCm device required"
-print("PyTorch", torch.__version__, "ROCm", torch.version.hip, "Triton", triton.__version__)
-print("Device", torch.cuda.get_device_name(), torch.cuda.get_device_properties(0))
-assert "gfx90a" in torch.cuda.get_device_properties(0).gcnArchName, "Expected a gfx90a GPU"
-assert ck.set_custom_kernels("auto") == "triton"
-assert {"triton", "triton_tiled"} <= set(PremixKernels.get_available_implementations())
-assert ck.mixmsg is PremixKernels.get_implementation("triton").mixmsg
-PY
+python "$kit/check_device.py" "$out/device.json"
 test_cases() {
     python -m pytest -p no:cacheprovider -o addopts= -q -rs "$@"
 }
