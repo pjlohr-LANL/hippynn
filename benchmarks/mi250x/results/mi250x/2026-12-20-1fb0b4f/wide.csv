@@ -1,0 +1,37 @@
+layer,width,atoms,degree,option,choice,cold_ms,median_ms,max_rel_l2
+hidden,150,384,3,auto,"20x150 (False, False, True) _indexmul_products,20x150 (True, True, False) _indexmul_products",4561.062908731401,2.0826817490160465,0.0
+hidden,150,384,3,triton,indexmul,2146.517334971577,2.0448178984224796,0.0
+hidden,150,384,3,triton_tiled,tiled,2.813396044075489,2.341883722692728,2.827969916888254e-07
+hidden,150,384,11,auto,"20x150 (False, False, True) _indexmul_products,20x150 (True, True, False) _indexmul_products",3133.2253119908273,2.1144640631973743,0.0
+hidden,150,384,11,triton,indexmul,672.3530027084053,2.0778728649020195,0.0
+hidden,150,384,11,triton_tiled,tiled,2.8495462611317635,2.3983516730368137,2.7822323516479936e-07
+hidden,150,384,32,auto,"20x150 (False, False, True) _indexmul_products,20x150 (True, True, False) _indexmul_products",1230.0225030630827,2.10358202457428,0.0
+hidden,150,384,32,triton,indexmul,334.8638052120805,2.069236245006323,0.0
+hidden,150,384,32,triton_tiled,tiled,2.658385783433914,2.3948559537529945,2.9304807572293245e-07
+hidden,256,384,3,auto,"20x256 (False, False, True) _indexmul_products,20x256 (True, True, False) _indexmul_products",3496.067550033331,2.6429970748722553,0.0
+hidden,256,384,3,triton,indexmul,2011.4921322092414,2.585394773632288,0.0
+hidden,256,384,3,triton_tiled,tiled,3.201749175786972,2.7955411933362484,1.5331928576433693e-07
+hidden,256,384,11,auto,"20x256 (False, False, True) _indexmul_products,20x256 (True, True, False) _indexmul_products",1561.5983428433537,2.6597389951348305,0.0
+hidden,256,384,11,triton,indexmul,659.9353440105915,2.637766767293215,0.0
+hidden,256,384,11,triton_tiled,tiled,3.0045867897570133,2.8416006825864315,1.866379319814451e-07
+hidden,256,384,32,auto,"20x256 (False, False, True) _indexmul_products,20x256 (True, True, False) _indexmul_products",781.0936621390283,2.6527750305831432,0.0
+hidden,256,384,32,triton,indexmul,339.4643422216177,2.5997129268944263,0.0
+hidden,256,384,32,triton_tiled,tiled,3.046847879886627,2.823436167091131,2.1299075585925792e-07
+hidden,321,384,3,auto,"20x321 (False, False, True) _indexmul_products,9x321 (True, False, False) _indexmul_products,9x321 (False, True, True) _indexmul_products,20x321 (True, True, False) _indexmul_products",4277.299623936415,3.0485717579722404,0.0
+hidden,321,384,3,triton,indexmul,3204.7615707851946,2.9689576476812363,0.0
+hidden,321,384,3,triton_tiled,tiled,4.109397064894438,3.776963334530592,3.5205261941282173e-07
+hidden,321,384,11,auto,"20x321 (False, False, True) _indexmul_products,9x321 (True, False, False) _indexmul_products,9x321 (False, True, True) _indexmul_products,20x321 (True, True, False) _indexmul_products",3126.062790863216,3.1115850433707237,0.0
+hidden,321,384,11,triton,indexmul,1117.3910698853433,2.995530143380165,0.0
+hidden,321,384,11,triton_tiled,tiled,3.994022961705923,3.8253357633948326,3.445535499503733e-07
+hidden,321,384,32,auto,"20x321 (False, False, True) _indexmul_products,9x321 (True, False, False) _indexmul_products,9x321 (False, True, True) _indexmul_products,20x321 (True, True, False) _indexmul_products",1554.3900453485548,3.082046750932932,0.0
+hidden,321,384,32,triton,indexmul,343.1936861015856,3.0019418336451054,0.0
+hidden,321,384,32,triton_tiled,tiled,4.095057956874371,3.827319946140051,3.6138641431509424e-07
+hidden,513,384,3,auto,"20x513 (False, False, True) _indexmul_products,9x513 (True, False, False) _indexmul_products,9x513 (False, True, True) _indexmul_products,20x513 (True, True, False) _indexmul_products",3400.048440787941,3.6080959253013134,0.0
+hidden,513,384,3,triton,indexmul,3232.919780071825,3.533882088959217,0.0
+hidden,513,384,3,triton_tiled,tiled,5.518745165318251,5.167855881154537,3.8745164404636073e-07
+hidden,513,384,11,auto,"20x513 (False, False, True) _indexmul_products,9x513 (True, False, False) _indexmul_products,9x513 (False, True, True) _indexmul_products,20x513 (True, True, False) _indexmul_products",2251.759509090334,3.6340239457786083,0.0
+hidden,513,384,11,triton,indexmul,1122.8204411454499,3.579439129680395,0.0
+hidden,513,384,11,triton_tiled,tiled,5.5131507106125355,5.182682070881128,3.0279462769560715e-07
+hidden,513,384,32,auto,"20x513 (False, False, True) _indexmul_products,9x513 (True, False, False) _indexmul_products,9x513 (False, True, True) _indexmul_products,20x513 (True, True, False) _indexmul_products",704.7303379513323,3.6721467040479183,0.0
+hidden,513,384,32,triton,indexmul,346.33927466347814,3.6023217253386974,0.0
+hidden,513,384,32,triton_tiled,tiled,5.644395016133785,5.158554762601852,3.4771017133981963e-07
