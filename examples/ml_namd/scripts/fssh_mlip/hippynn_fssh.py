@@ -158,6 +158,7 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
         """PySEQM hook: set up states/coeffs/DOF, seed velocities (nac_dot_v needs v at t=0), then defer."""
         self._setup_states(mol)
         self._validated_species = None
+        self.previous_nac = None
         self._init_coeffs(mol)
         self.set_dof(mol)
         self.initialize_velocity(mol)  # nac_dot_v needs v at t=0
@@ -243,7 +244,9 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
             None,
         )
         nac = {}
-        valid = torch.ones(n, dtype=torch.bool, device=dev)
+        # PySEQM first checks termination after the first step. Keep failures
+        # from initialization and never update the phase of a failed trajectory.
+        valid = torch.ones(n, dtype=torch.bool, device=dev) if self.previous_nac is None else mol.cis_converged.clone()
         for i, j in self._full_nac_pair_keys:
             si, sj, name = self.labels[i], self.labels[j], f"{self.labels[i]}{self.labels[j]}"
             # PySEQM convention (seqm_functions/nac.py:452-453): nac = coupling / (E_j - E_i),
@@ -258,7 +261,8 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
             nac[i, j] = coupling.reshape(n, a, 3).to(device=dev, dtype=dtype)
             valid &= usable & torch.isfinite(nac[i, j]).all(dim=(1, 2))
         mol.cis_converged = valid
-        self.esdriver.notconverged = ~valid
+        # PySEQM rebuilds the density matrix on SCF failure. The ML model has none.
+        self.esdriver.notconverged = torch.zeros_like(valid)
         for value in nac.values():
             value.masked_fill_(~valid[:, None, None], 0)
         mol.nac = self._phase_match(nac, valid)
