@@ -1,0 +1,43 @@
+{
+  "status": "pass",
+  "versions": {
+    "reference": "8edb99ad204ca77da11b9f601db7b7e19b022c18",
+    "selected": "6a11238fd2083fa8b2d1d19b45d3c8a66d3905ad"
+  },
+  "adapter": "25ca5855abbbc748ba4edaa074db21c7618a8cd7",
+  "device": {
+    "torch": "2.15.0+rocm7.14",
+    "device": "cuda",
+    "precision": "float64",
+    "target": "mi250x",
+    "name": "AMD Instinct MI250X",
+    "architecture": "gfx90a",
+    "memory_bytes": 68702699520,
+    "multiprocessors": 110,
+    "visible_devices": 1,
+    "rocm": "7.14.60850",
+    "cuda": null
+  },
+  "start": 0,
+  "trajectories": 16,
+  "steps": 50,
+  "timestep_fs": 0.1,
+  "seed": 422,
+  "hop_events": 0,
+  "accepted_hops": 0,
+  "charge_pairs": "not tested",
+  "max_abs_error": {
+    "energies": 4.440892098500626e-15,
+    "forces": 4.8183679268731794e-14,
+    "signed_gaps": 7.549516567451064e-15,
+    "scaled_couplings": 8.43769498715119e-15,
+    "coordinates": 4.440892098500626e-16,
+    "velocities": 1.6653345369377348e-16,
+    "active_force": 2.842170943040401e-14,
+    "amplitudes": 3.5535635916417463e-14,
+    "nac_dot": 1.3877787807814457e-15,
+    "phase_matched": 1.1679546219056647e-13
+  },
+  "atol": 1e-08,
+  "rtol": 1e-06
+}

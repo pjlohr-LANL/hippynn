@@ -1,0 +1,47 @@
+{
+  "model_a_sha256": "f35b9d136691d2fe0b4ab66720374a9c023d9dafbe6efd0c53e7e88cb2a47b2b",
+  "masks": {
+    "train": {
+      "size": 1600,
+      "sha256": "10e032a22dc078511b2940dcfd89909481d5ece811f2ea738ae1ec17f2eae4c9"
+    },
+    "valid": {
+      "size": 200,
+      "sha256": "5f37cd7e2ff93580ae6e9880698a58a8688b64efe27f2df0e08280521fd0cce4"
+    },
+    "test": {
+      "size": 200,
+      "sha256": "9347f1941b4c5328afcea023ea6fd9ccc6e75425e9ac2693d5cd6d7d7ccf5ba7"
+    }
+  },
+  "predicted_inputs": {
+    "acn_GDV12.npy": "97b85590c98d5b827eb18991a1ac043b55ee10f30e6da859de1b197f7e27f121",
+    "acn_GAP12.npy": "2dbb3bc29d360380f7e7f4d613457d15f55e1c6240eaf4df389eaaae87aef806",
+    "acn_GDV13.npy": "179d390f4e59a8fab027c5f00d845b88ec57083a22a9df8067665ca38cd63e4f",
+    "acn_GAP13.npy": "13036d9a9a02e9d222c06426654a986e02ca39b4f205369ff8a42d42af15583e",
+    "acn_GDV23.npy": "a65c2fc5050855bc859ae086ae36f62fc1d9848d07164d7a56417c3113554d7b",
+    "acn_GAP23.npy": "52fc8555c3ceb6aef74fdb373793d2fe172c47f3d991ef2782582b33db4f493e"
+  },
+  "reference_targets": {
+    "acn_R.npy": "5de5e43ebf7f23238462ff5e32f2378cf671543921f9e99370a00da7ae010390",
+    "acn_Z.npy": "0b42e594de35cab1515709171ff32ffd9aacbf4f2465916ec8f727a6ca9bd5fe",
+    "acn_dENACR12.npy": "710705c15e5b0a3ace7bb6c313d89774f23c5f9665ae5443c92b942d613567a6",
+    "acn_dENACR13.npy": "30769efc4643ea3e9578fca872f218fc6d3d4739ccbd74ea8ff798ac2b7c1c74",
+    "acn_dENACR23.npy": "cfb3805661a621d78ff5a8f2fe871ddd65ce3d382d09d610953b27d679ea7fee"
+  },
+  "model_b_sha256": "66ac392556be7e01bb1a10cd91f7061618f09b082d13cf7ae5e4b1f15b676bf8",
+  "structures": [
+    "fdd0043343b48ed5167da51122823fcdd713fe0537adc220d252ea954aa955d6",
+    "71ab11ca379c08c1fda6628a72f3e0326ebdd2d421d38b994c5ad22b5e5bcbdd"
+  ],
+  "training_revision": "8edb99ad204ca77da11b9f601db7b7e19b022c18",
+  "examples_and_adapter": "25ca5855abbbc748ba4edaa074db21c7618a8cd7",
+  "validator": "d442bee1d005bb31845597d37d8140d781ced0c0",
+  "pyseqm": "e273f6d6f72bb2ced3f0e1a8491b39d09f4d2b5c",
+  "seed": 42,
+  "batch_size": 64,
+  "max_epochs": 20,
+  "training_dtype": "float32",
+  "genA_source_matches": true,
+  "train_test_masks_shared": true
+}

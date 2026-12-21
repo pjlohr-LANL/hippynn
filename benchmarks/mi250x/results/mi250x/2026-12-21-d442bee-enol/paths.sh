@@ -1,0 +1,6 @@
+export EX="$PWD/training/examples/ml_namd/examples/enol"
+export ML_NAMD_DATA_ROOT="$EX/data" ML_NAMD_RUN_ROOT="$EX/runs"
+export POOL="$ML_NAMD_DATA_ROOT/enol/balf" ICS="$EX/ics"
+export MODEL_A="$ML_NAMD_RUN_ROOT/model_A/enol/balf/stratified/rnd_seed_42/model"
+export MODEL_B="$ML_NAMD_RUN_ROOT/model_B/enol/balf/both/stratified/rnd_seed_42/model"
+export GENA="$ML_NAMD_RUN_ROOT/model_B/enol/balf/stratified/rnd_seed_42/genA_pool"
