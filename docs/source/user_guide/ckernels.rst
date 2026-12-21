@@ -338,6 +338,13 @@ In eager mode both options use ``"postmix"`` if there are no pairs. Neither take
 pass into account. With ``"heuristic"`` we only run one of the two calculations, but there
 may still be some start-up time associated with compilation and autotuning of the kernels.
 
+The input features of the first interaction layer are usually a one-hot encoding of the species. In this case each
+pair contributes to just one of the input features, so for ``"postmix"`` we use the species of :math:`p_j` as another
+index of the atom sum rather than multiplying by the zeros. HIP-NN-TS and HIP-HOP-NN do this when the input comes
+from :class:`~hippynn.layers.indexers.OneHotSpecies` through :class:`~hippynn.layers.indexers.PaddingIndexer`
+using the same encoder's mask. This removes the all-zero padding rows. Direct network calls and custom
+encodings use every feature, including when a boolean row has zero or several active entries.
+
 Inside ``torch.compile`` we can't time the two orders, and an order that depended on the numbers of atoms
 and pairs might have to be compiled again for another batch. So in a compiled network, both options compare
 only the multiplications and additions for each pair. These depend on the numbers of features, sensitivities
@@ -345,7 +352,8 @@ and tensor components, but not on the batch. To use the order that is faster for
 the network with ``"postmix"`` and ``"premix"`` and set ``INTERACTION_SCHEDULE`` yourself.
 
 HIP-NN-TS layers saved before ``cusp_reg`` was a parameter use a value of 1e-30. The forces of these
-models can be sensitive to roundoff for symmetric structures, so both options keep ``"postmix"`` for them.
+models can be sensitive to roundoff for symmetric structures. Both options keep the original dense
+``"postmix"`` calculation for them, even when the input is one-hot. Explicit ``"premix"`` still applies.
 
 
 The indexmul Kernel

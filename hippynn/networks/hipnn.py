@@ -230,6 +230,17 @@ class Hipnn(torch.nn.Module):
         params = list(set(params))
         return params
 
+    def _one_hot_species(self, features):
+        """
+        Returns the index of the nonzero input feature of each atom, for use in the first interaction layer.
+
+        The graph must establish that these are unpadded OneHotSpecies features.
+        A boolean dtype alone permits all-zero and multi-hot rows.
+        """
+        if self.species_set is None or features.dtype != torch.bool or features.shape[1] != self.nf_in:
+            return None
+        return features.to(torch.uint8).argmax(dim=1)
+
     def forward(self, features, pair_first, pair_second, pair_dist):
         features = features.to(pair_dist.dtype)  # Convert one-hot features to floating point features.
 
@@ -266,7 +277,8 @@ class HipnnVec(Hipnn):
         # cusp regularization for tensor sensitivity l>0. Defaults to 1e-6.
         super().__init__(*args, cusp_reg=cusp_reg, **kwargs)
 
-    def forward(self, features, pair_first, pair_second, pair_dist, pair_coord):
+    def forward(self, features, pair_first, pair_second, pair_dist, pair_coord, *, _one_hot_input=False):
+        species = self._one_hot_species(features) if _one_hot_input else None
         features = features.to(pair_dist.dtype)  # Convert one-hot features to floating point features.
 
         if pair_dist.ndim == 2:
@@ -281,7 +293,8 @@ class HipnnVec(Hipnn):
             int_layer = block[0]
             atom_layers = block[1:]
 
-            features = int_layer(features, pair_first, pair_second, pair_dist, pair_coord)
+            features = int_layer(features, pair_first, pair_second, pair_dist, pair_coord, species)
+            species = None  # Only the input features are one-hot.
             if not self.resnet:
                 features = self.activation(features)
             for lay in atom_layers:

@@ -8,6 +8,8 @@ import pytest
 import torch
 
 from hippynn import custom_kernels, settings
+from hippynn.graphs import GraphModule
+from hippynn.graphs.nodes import inputs, networks
 from hippynn.custom_kernels import interaction_sums
 from hippynn.custom_kernels.registry import IndexMulKernels
 from hippynn.layers.hiplayers.interactions import HOPInteractionLayer, InteractLayer, InteractLayerQuad, InteractLayerVec
@@ -143,9 +145,10 @@ def kernel_settings():
 
 
 @pytest.mark.parametrize("order", ["postmix", "premix", "heuristic", "auto"])
-@pytest.mark.parametrize("angular", [False, True])
-def test_compiled_interaction_sum(kernel_settings, order, angular):
+@pytest.mark.parametrize("angular,one_hot", [(False, False), (True, False), (True, True)])
+def test_compiled_interaction_sum(kernel_settings, order, angular, one_hot):
     """Every schedule can use the same compiled graph for different batch sizes."""
+    torch.compiler.reset()  # Each case compiles the same function, up to a limit for the whole process.
     kernel_settings.INTERACTION_SCHEDULE = order
     kernel_settings.USE_INDEXMUL_KERNELS = "sparse"  # Exercise the indexmul custom op in angular premix.
     custom_kernels.set_custom_kernels("pytorch")
@@ -157,8 +160,10 @@ def test_compiled_interaction_sum(kernel_settings, order, angular):
         i = atoms.repeat(2)
         j = torch.cat([atoms.roll(1), atoms.roll(-1)])
         tensors = torch.randn(len(i), 4, dtype=torch.float64) if angular else None
-        args = torch.randn(len(i), 2, dtype=torch.float64), torch.randn(n_atoms, 3, dtype=torch.float64), weights, i, j, tensors
-        torch.testing.assert_close(compiled(*args), interaction_sums.postmix(*args))
+        species = atoms % 3 if one_hot else None
+        features = torch.eye(3, dtype=torch.float64)[species] if one_hot else torch.randn(n_atoms, 3, dtype=torch.float64)
+        args = torch.randn(len(i), 2, dtype=torch.float64), features, weights, i, j, tensors
+        torch.testing.assert_close(compiled(*args, species), interaction_sums.postmix(*args))
 
     check(40)
     with torch.compiler.set_stance("fail_on_recompile"):
@@ -177,6 +182,21 @@ def test_angular_premix_autocast(kernel_settings):
     torch.testing.assert_close(actual, interaction_sums.postmix(*args))
 
 
+@pytest.mark.parametrize("angular_dtype", [torch.float32, torch.bfloat16])
+def test_one_hot_postmix_autocast(kernel_settings, angular_dtype):
+    """Keep the two operands of angsum in a common dtype, including the sparse fallback."""
+    kernel_settings.USE_INDEXMUL_KERNELS = "sparse"
+    custom_kernels.set_custom_kernels("pytorch")
+    i, j = torch.tensor([[0, 0, 1], [1, 2, 0]])
+    weights = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+    args = torch.ones(3, 2), torch.eye(3), weights, i, j
+    angular = torch.ones(3, 4)
+    expected = interaction_sums.postmix(*args, angular)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = interaction_sums.postmix(*args, angular.to(angular_dtype), species=torch.arange(3))
+    torch.testing.assert_close(actual.float(), expected)
+
+
 def test_interaction_sum_fallback(kernel_settings):
     """If postmix runs out of memory during timing, premix gives the same values and gradients."""
     kernel_settings.INTERACTION_SCHEDULE = "auto"
@@ -193,9 +213,12 @@ def test_interaction_sum_fallback(kernel_settings):
     torch.testing.assert_close(torch.autograd.grad(actual.sum(), weights), torch.autograd.grad(expected.sum(), weights))
 
 
-@pytest.mark.parametrize("layer_class", [InteractLayer, InteractLayerVec, InteractLayerQuad, HOPInteractionLayer])
-def test_force_training_across_mixing_orders(kernel_settings, layer_class):
-    """Changing the contraction order should leave force training unchanged."""
+@pytest.mark.parametrize(
+    "layer_class,one_hot",
+    [(InteractLayer, False), *itertools.product([InteractLayerVec, InteractLayerQuad, HOPInteractionLayer], [False, True])],
+)
+def test_force_training_across_mixing_orders(kernel_settings, layer_class, one_hot):
+    """Changing the contraction order or specifying the species of one-hot features should leave force training unchanged."""
     custom_kernels.set_custom_kernels("pytorch")
     args = 3, 5, 2, 0.5, 3.0, 4.0, GaussianSensitivityModule
     if layer_class is HOPInteractionLayer:
@@ -207,11 +230,12 @@ def test_force_training_across_mixing_orders(kernel_settings, layer_class):
         layer = layer_class(*args, cusp_reg=1e-6)
     layer.double()
     parameters = [p for p in layer.parameters() if p.requires_grad]
-    features = torch.randn(4, 3, dtype=torch.float64)
+    species = torch.tensor([2, 0, 2, 1]) if one_hot else None
+    features = torch.eye(3, dtype=torch.float64)[species] if one_hot else torch.randn(4, 3, dtype=torch.float64)
     positions = torch.tensor([[0, 0, 0], [1.1, 0, 0], [0, 1.4, 0], [0, 0, 1.2]], dtype=torch.float64, requires_grad=True)
     i, j = torch.where(~torch.eye(4, dtype=torch.bool))
 
-    def evaluate(order):
+    def evaluate(order, *species):
         kernel_settings.INTERACTION_SCHEDULE = order
         custom_kernels.clear_caches()
         vectors = positions[j] - positions[i]
@@ -221,7 +245,7 @@ def test_force_training_across_mixing_orders(kernel_settings, layer_class):
             inputs.append(torch.cat(extractor(vectors / distances[:, None]), dim=1))
         elif layer_class is not InteractLayer:
             inputs.append(vectors)
-        output = layer(*inputs)
+        output = layer(*inputs, *species)
         energy = output.square().sum()
         (forces,) = torch.autograd.grad(-energy, positions, create_graph=True)
         return output, forces, torch.autograd.grad(forces.square().sum(), parameters)
@@ -229,6 +253,9 @@ def test_force_training_across_mixing_orders(kernel_settings, layer_class):
     expected = evaluate("postmix")
     for order in ("premix", "heuristic", "auto"):
         torch.testing.assert_close(evaluate(order), expected)
+    if one_hot:
+        for order in ("postmix", "premix", "heuristic", "auto"):
+            torch.testing.assert_close(evaluate(order, species), expected)
 
 
 @pytest.mark.parametrize("layer_class", [InteractLayerVec, InteractLayerQuad])
@@ -246,3 +273,91 @@ def test_deprecated_cusp_reg_keeps_postmix(kernel_settings, layer_class, cusp_re
         with patch.object(interaction_sums, "premix", wraps=interaction_sums.premix) as premix:
             layer(*args)
         assert premix.called == (order == "premix" or (order == "heuristic" and cusp_reg > 1e-30))
+
+
+@pytest.mark.parametrize("layer_class", [InteractLayerVec, InteractLayerQuad])
+def test_legacy_one_hot_uses_dense_postmix(kernel_settings, layer_class):
+    """A species lookup also changes the summation order for old, cancellation-sensitive layers."""
+    custom_kernels.set_custom_kernels("pytorch")
+    layer = layer_class(3, 2, 2, 0.5, 3.0, 4.0, GaussianSensitivityModule, cusp_reg=1e-30)
+    vectors = torch.tensor([[1.1, 0, 0], [-1.1, 0, 0]])
+    args = torch.eye(3), torch.tensor([0, 0]), torch.tensor([1, 2]), vectors.norm(dim=1), vectors
+    kernel_settings.INTERACTION_SCHEDULE = "postmix"
+    expected = layer(*args)
+    with patch.object(custom_kernels, "tensor_envsum", wraps=custom_kernels.tensor_envsum) as tensor_envsum:
+        for order in ("postmix", "heuristic", "auto"):
+            kernel_settings.INTERACTION_SCHEDULE = order
+            custom_kernels.clear_caches()
+            torch.testing.assert_close(layer(*args, torch.arange(3)), expected, rtol=0, atol=0)
+            tensor_envsum.assert_called_once()
+            tensor_envsum.reset_mock()
+        kernel_settings.INTERACTION_SCHEDULE = "premix"
+        custom_kernels.clear_caches()
+        layer(*args, torch.arange(3))
+        tensor_envsum.assert_not_called()
+
+
+@pytest.fixture(params=[networks.HipnnVec, networks.HipnnQuad, networks.HipHopnn])
+def tensor_network(kernel_settings, request):
+    custom_kernels.set_custom_kernels("pytorch")
+    params = dict(
+        n_features=5,
+        n_sensitivities=2,
+        dist_soft_min=0.5,
+        dist_soft_max=3.0,
+        dist_hard_max=4.0,
+        n_atom_layers=1,
+        n_interaction_layers=2,
+        possible_species=[0, 1, 6, 8],
+    )
+    nodes = [inputs.SpeciesNode("Z"), inputs.PositionsNode("R")]
+    network = request.param("net", nodes, module_kwargs=params)
+    return network, GraphModule(nodes, [network]).double()
+
+
+def test_one_hot_input_features(kernel_settings, tensor_network):
+    """Only the first layer can use the species, and only with the standard encoder and padding mask."""
+    network, graph = tensor_network
+    kernel_settings.INTERACTION_SCHEDULE = "postmix"
+    species = torch.tensor([[8, 1, 8, 6, 0]])
+    positions = torch.tensor([[[0, 0, 0], [1.1, 0, 0], [0, 1.4, 0], [0, 0, 1.2], [0, 0, 0]]], dtype=torch.float64)
+
+    def evaluate():
+        with patch.object(custom_kernels, "interaction_sum", wraps=custom_kernels.interaction_sum) as interaction_sum:
+            output, = graph(species, positions)
+        return output, [call.args[6] for call in interaction_sum.call_args_list]
+
+    output, (first, second) = evaluate()
+    assert first.tolist() == [2, 0, 2, 1] and second is None
+    # Replacing a module after graph construction invalidates the one-hot guarantee.
+    padder = network.parents[0].parents[0]
+    encoder = padder.parents[0].parents[0]
+    graph.moddict[graph.names_dict[encoder]] = torch.nn.Sequential(graph.get_module(encoder))
+    expected, unused = evaluate()
+    torch.testing.assert_close(output, expected)
+    assert unused == [None, None]
+
+
+@pytest.mark.parametrize("order", ["postmix", "premix", "auto"])
+def test_boolean_input_features(kernel_settings, tensor_network, order, monkeypatch):
+    """Zero, multi-hot and one-hot rows should have the same values and forces as dense floats."""
+    node, graph = tensor_network
+    network = graph.get_module(node)
+    kernel_settings.INTERACTION_SCHEDULE = order
+    monkeypatch.setattr(kernel_settings, "WARN_LOW_DISTANCES", False)
+    features = torch.tensor([[0, 0, 0], [1, 1, 0], [0, 0, 1], [1, 0, 0]], dtype=torch.bool)
+    positions = torch.tensor([[0, 0, 0], [1.1, 0, 0], [0, 1.4, 0], [0, 0, 1.2]], dtype=torch.float64, requires_grad=True)
+    i, j = torch.where(~torch.eye(4, dtype=torch.bool))
+
+    def evaluate(model, x):
+        vectors = positions[j] - positions[i]
+        output = model(x, i, j, vectors.norm(dim=1), vectors)[-1]
+        forces, = torch.autograd.grad(-output.square().sum(), positions)
+        return output, forces
+
+    expected = evaluate(network, features.double())
+    # HIP-HOP also exercises the tensor extractor under torch.compile.
+    if order == "auto" and isinstance(node, networks.HipHopnn):
+        torch.compiler.reset()
+        network = torch.compile(network, backend="eager", fullgraph=True, dynamic=True)
+    torch.testing.assert_close(evaluate(network, features), expected)
