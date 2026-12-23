@@ -117,15 +117,15 @@ class InteractLayerVec(InteractLayer):
     def set_extra_state(self, state):
         self.cusp_reg = state["cusp_reg"]
 
-    def interaction_sum(self, *args):
+    def interaction_sum(self, *args, species=None):
         """The interaction sum, in the original order for layers saved before cusp_reg was a parameter."""
         # With almost no regularization, roundoff can change the forces when the vectors or quadrupoles
-        # cancel, so we only change the order of these layers if the user selects premix.
-        if self.cusp_reg <= DEPRECATED_CUSP_REG and settings.INTERACTION_SCHEDULE in ("heuristic", "auto"):
+        # cancel. Even grouping by species in postmix can change the reduction order.
+        if self.cusp_reg <= DEPRECATED_CUSP_REG and settings.INTERACTION_SCHEDULE in ("heuristic", "auto", "postmix"):
             return custom_kernels.interaction_sums.postmix(*args)
-        return custom_kernels.interaction_sum(*args)
+        return custom_kernels.interaction_sum(*args, species)
 
-    def forward(self, in_features, pair_first, pair_second, dist_pairs, coord_pairs):
+    def forward(self, in_features, pair_first, pair_second, dist_pairs, coord_pairs, species=None):
 
         sense_vals = self.sensitivity(dist_pairs)
 
@@ -135,7 +135,9 @@ class InteractLayerVec(InteractLayer):
 
         # Message passing, stack tensors to coalesce custom kernel call.
         # shape (n_atoms, 4, nf_out)
-        features_stacked = self.interaction_sum(sense_vals, in_features, self.int_weights, pair_first, pair_second, tensors_stacked)
+        features_stacked = self.interaction_sum(
+            sense_vals, in_features, self.int_weights, pair_first, pair_second, tensors_stacked, species=species
+        )
 
         # separate to tensor components
         features_out, features_out_vec = torch.split(features_stacked, [1, 3], dim=1)
@@ -166,7 +168,7 @@ class InteractLayerQuad(InteractLayerVec):
         upper_ind = torch.as_tensor([0, 1, 2, 4, 5], dtype=torch.int64)
         self.register_buffer("upper_ind", upper_ind, persistent=False)  # Static, not part of module state
 
-    def forward(self, in_features, pair_first, pair_second, dist_pairs, coord_pairs):
+    def forward(self, in_features, pair_first, pair_second, dist_pairs, coord_pairs, species=None):
 
         sense_vals = self.sensitivity(dist_pairs)
 
@@ -186,7 +188,9 @@ class InteractLayerQuad(InteractLayerVec):
 
         # Message passing, stack tensors to coalesce custom kernel call.
         # shape (n_atoms, 9, nf_out)
-        features_stacked = self.interaction_sum(sense_vals, in_features, self.int_weights, pair_first, pair_second, tensors_stacked)
+        features_stacked = self.interaction_sum(
+            sense_vals, in_features, self.int_weights, pair_first, pair_second, tensors_stacked, species=species
+        )
 
         # separate to tensor components
         features_out, features_out_vec, features_out_quad = torch.split(features_stacked, [1, 3, 5], dim=1)
@@ -282,7 +286,7 @@ class HOPInteractionLayer(InteractLayer):
         p += [self.mixing_weights]
         return p
 
-    def forward(self, in_features, pair_first, pair_second, dist_pairs, tensor_rhats):
+    def forward(self, in_features, pair_first, pair_second, dist_pairs, tensor_rhats, species=None):
 
         features_out_selfpart = self.selfint(in_features)
 
@@ -292,7 +296,7 @@ class HOPInteractionLayer(InteractLayer):
         # set up sensitivity for message passing
         sense_scalar = self.sensitivity(dist_pairs)
         tensor_features = custom_kernels.interaction_sum(
-            sense_scalar, in_features, self.int_weights, pair_first, pair_second, tensor_rhats
+            sense_scalar, in_features, self.int_weights, pair_first, pair_second, tensor_rhats, species
         )
 
         # move tensor features to last dimension and compute invariants

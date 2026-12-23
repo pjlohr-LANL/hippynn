@@ -122,6 +122,8 @@ New Features:
   which generates the same code as ``"triton_codegen"`` in the Metal shading language.
   With automatic selection we prefer it to numba. It supports the same floating point types
   as the Metal indexmul.
+- In the first interaction layer of HIP-NN-TS and HIP-HOP-NN, we now use the species to skip the zeros of the one-hot
+  input features in the ``"postmix"`` sum.
 - In HIP-NN, HIP-NN-TS and HIP-HOP-NN we can now multiply the features by the interaction
   weights before summing over neighbors (``INTERACTION_SCHEDULE="premix"``) or afterwards
   (``"postmix"``). Use ``"heuristic"`` or ``"auto"`` (the default) to choose the order for each layer.
