@@ -18,7 +18,6 @@ from time import perf_counter
 import torch
 
 from .. import custom_kernels, settings
-from .indexmul_operations import angsum, mixmsg
 from .utils import _DEVICE_CONTEXT_LOCK, _triton_autotuners
 
 
@@ -52,17 +51,18 @@ def premix(sense, features, weights, pair_first, pair_second, angular=None):
         sense, angular, premixed = sense.to(dtype), angular.to(dtype), premixed.to(dtype)
     # Keep the sparse matrix multiply inside indexmul in the same dtype.
     with torch.autocast(features.device.type, enabled=False):
-        messages = mixmsg(sense, premixed, pair_second)
-        return angsum(angular, messages, pair_first, features.shape[0])
+        messages = custom_kernels.mixmsg(sense, premixed, pair_second)
+        return custom_kernels.angsum(angular, messages, pair_first, features.shape[0])
 
 
 _schedule_cache = {}
+_wide_cache = {}
 
 
 @torch.no_grad()
-def _time_schedules(args, device):
-    """Choose the faster order, or the other order if one runs out of memory during timing."""
-    timings = {premix: [], postmix: []}
+def _time_schedules(args, device, first=premix, second=postmix):
+    """Choose the faster implementation, keeping the other if one runs out of memory."""
+    timings = {first: [], second: []}
     for run in range(4):
         for schedule, times in timings.items():
             start = perf_counter()
@@ -78,7 +78,7 @@ def _time_schedules(args, device):
                 with _DEVICE_CONTEXT_LOCK:
                     for tuner in _triton_autotuners:
                         tuner.nargs = None
-                other = postmix if schedule is premix else premix
+                other = second if schedule is first else first
                 warnings.warn(
                     f"Ran out of memory timing {schedule.__name__}. Using {other.__name__} instead.\n{error}",
                     RuntimeWarning,
