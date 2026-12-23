@@ -158,7 +158,8 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
         """PySEQM hook: set up states/coeffs/DOF, seed velocities (nac_dot_v needs v at t=0), then defer."""
         self._setup_states(mol)
         self._validated_species = None
-        self.previous_nac = None
+        # PySEQM applies and clears the checkpoint state in super().initialize, after the first prediction.
+        self.previous_nac = self._restored_previous_nac(mol)
         self._init_coeffs(mol)
         self.set_dof(mol)
         self.initialize_velocity(mol)  # nac_dot_v needs v at t=0
@@ -166,6 +167,21 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
         return super().initialize(
             mol, remove_com=remove_com, learned_parameters=learned_parameters, *args, **kwargs
         )
+
+    def _restored_previous_nac(self, mol):
+        """Coupling vectors that fixed the sign convention at the checkpoint, or None for a new run."""
+        state = getattr(self, "_resume_state", None) or {}
+        saved = state.get("previous_nac")
+        if not saved:
+            return None
+        dev, dtype = mol.coordinates.device, mol.coordinates.dtype
+        return {tuple(int(x) for x in k): v.to(device=dev, dtype=dtype) for k, v in saved.items()}
+
+    def _save_checkpoint_and_report(self, ckpt, path):
+        """Keep the phase reference so a restart continues the same sign convention."""
+        if self.previous_nac is not None and isinstance(ckpt.get("nad_state"), dict):
+            ckpt["nad_state"]["previous_nac"] = {k: v.detach().cpu() for k, v in self.previous_nac.items()}
+        return super()._save_checkpoint_and_report(ckpt, path)
 
     def initialize_velocity(self, mol, vel_com=True):
         """Keep pre-supplied velocities if present; otherwise draw them via the base class."""
@@ -246,7 +262,9 @@ class HiphopSurfaceHopping(SurfaceHoppingDynamics):
         nac = {}
         # PySEQM first checks termination after the first step. Keep failures
         # from initialization and never update the phase of a failed trajectory.
-        valid = torch.ones(n, dtype=torch.bool, device=dev) if self.previous_nac is None else mol.cis_converged.clone()
+        # After a restart the new molecule has no flags yet; PySEQM restores terminated trajectories itself.
+        previous = getattr(mol, "cis_converged", None) if self.previous_nac is not None else None
+        valid = previous.clone() if torch.is_tensor(previous) else torch.ones(n, dtype=torch.bool, device=dev)
         for i, j in self._full_nac_pair_keys:
             si, sj, name = self.labels[i], self.labels[j], f"{self.labels[i]}{self.labels[j]}"
             # PySEQM convention (seqm_functions/nac.py:452-453): nac = coupling / (E_j - E_i),
