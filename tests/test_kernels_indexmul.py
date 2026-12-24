@@ -135,10 +135,12 @@ def test_premix_default(monkeypatch):
     assert kernels.angsum is indexmul_operations.angsum
 
 
-@pytest.mark.parametrize("implementation", PremixKernels.get_available_implementations())
-@pytest.mark.parametrize("n_pairs,n_left,width", [(5, 4, 5), (5, 20, 96), (5, 20, 145), (0, 4, 8)])
+@pytest.mark.parametrize("implementation", ["pytorch", "triton", "triton_tiled"])
+@pytest.mark.parametrize("n_pairs,n_left,width", [(5, 4, 5), (5, 20, 96), (5, 20, 129), (5, 20, 145), (0, 4, 8)])
 def test_premix_products(kernel_settings, implementation, n_pairs, n_left, width):
     """Compare values and both derivatives with explicit PyTorch products on the CPU."""
+    if implementation != "pytorch" and "triton" not in custom_kernels.CUSTOM_KERNELS_AVAILABLE:
+        pytest.skip("Triton not available")
     kernel_settings.TRITON_AUTOTUNE = "off"
     kernel_settings.USE_PREMIX_KERNELS = implementation
     kernel_settings.USE_INDEXMUL_KERNELS = "pytorch"
@@ -163,8 +165,9 @@ def test_premix_products(kernel_settings, implementation, n_pairs, n_left, width
             with patch.object(custom_kernels, "indexmul", wraps=custom_kernels.indexmul) as indexmul:
                 messages = custom_kernels.mixmsg(x, table, indices)
                 env = custom_kernels.angsum(x, y, indices, len(table))
-            # The 20 by 145 case exceeds the padded size limit for a single program.
-            assert indexmul.called == (implementation == "pytorch" or (implementation == "triton" and width == 145))
+            # A 20-row table fits 128 columns. Width 129 leaves a one-column final tile.
+            wide = n_left == 20 and width > 128
+            assert indexmul.called == (implementation == "pytorch" or (implementation == "triton" and wide))
         inputs = x, y, table
         grads = torch.autograd.grad(messages.square().sum() + env.square().sum(), inputs, create_graph=True)
         second = torch.autograd.grad(sum(g.square().sum() for g in grads), inputs)

@@ -44,9 +44,9 @@ _MAX_TABLE = 32 * 128
 # Up to this many components k, use pair_products_kernel when we don't need the sum over pairs.
 _MAX_UNSORTED = 4
 
-# NVIDIA triton requires a minimum reduction dimension for float32 tl.dot
-# (16 in triton 3.6, 8 in 3.9). On ROCm even a single element is supported.
-_MIN_DOT_K = 1 if torch.version.hip is not None else 16
+# Pad only reduction dimensions. A length of 16 works for float32 tl.dot
+# across Triton backends, including when the reduction is over pairs.
+_MIN_DOT_K = 16
 
 
 def _row_blocks(n_left, n_right, compute_left, compute_right):
@@ -60,10 +60,10 @@ def _prune_pair_blocks(configs, named_args, *, fast, smallest, **kwargs):
     """Keep the first of ``fast`` for "off", all of them for "fast", and any reasonable tile size for the rest."""
     args = {**named_args, **kwargs}
     level, warp_size, _ = tuning_parameters(args["LEFT"] if args["LEFT"] is not None else args["RIGHT"])
-    width = args["RIGHT_BLOCK"]
+    width = max(args["LEFT_BLOCK"], args["RIGHT_BLOCK"])
     # The table sum reduces over pairs. Even one invalid candidate can stop autotuning.
     min_pairs = _MIN_DOT_K if args.get("COMPUTE_TABLE") else 1
-    # Give the tile sizes in elements of M, so that narrow layers use more pairs in each block.
+    # Limit the larger of the two pair tensors, even for tall, narrow tables.
     fast = [(min(64, max(smallest, min_pairs, volume // width)), warps) for volume, warps in fast]
     if level == "off":
         fast = fast[:1]
