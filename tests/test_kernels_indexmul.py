@@ -8,10 +8,10 @@ import pytest
 import torch
 
 from hippynn import custom_kernels, settings
-from hippynn.custom_kernels import interaction_sums
-from hippynn.custom_kernels.registry import IndexMulKernels
 from hippynn.graphs import GraphModule
 from hippynn.graphs.nodes import inputs, networks
+from hippynn.custom_kernels import interaction_sums
+from hippynn.custom_kernels.registry import IndexMulKernels
 from hippynn.layers.hiplayers.interactions import HOPInteractionLayer, InteractLayer, InteractLayerQuad, InteractLayerVec
 from hippynn.layers.hiplayers.sensitivity import GaussianSensitivityModule
 from hippynn.layers.hiplayers.tensors import TensorExtractor
@@ -268,7 +268,7 @@ def test_species_force_training(kernel_settings, tensor_network, monkeypatch, de
 
     def evaluate(enabled, expected_calls):
         monkeypatch.setattr(kernel_settings, "USE_SPECIES_POSTMIX", enabled)
-        with patch.object(interaction_sums, "angsum", wraps=interaction_sums.angsum) as angsum:
+        with patch.object(custom_kernels.indexmul_operations, "angsum", wraps=custom_kernels.indexmul_operations.angsum) as angsum:
             output, = graph(species, positions)
         assert angsum.call_count == expected_calls
         energy = output[-1].square().sum()

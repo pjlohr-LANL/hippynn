@@ -135,14 +135,14 @@ New Features:
   which generates the same code as ``"triton_codegen"`` in the Metal shading language.
   With automatic selection we prefer it to numba. It supports the same floating point types
   as the Metal indexmul.
+- Added ``USE_SPECIES_POSTMIX`` to group neighbors by species in the first postmix
+  interaction of HIP-NN-TS and HIP-HOP-NN with standard one-hot inputs. This is off by default.
 - In HIP-NN, HIP-NN-TS and HIP-HOP-NN we can now multiply the features by the interaction
   weights before summing over neighbors (``INTERACTION_SCHEDULE="premix"``) or afterwards
   (``"postmix"``). Use ``"heuristic"`` or ``"auto"`` (the default) to choose the order for each layer.
   Inside ``torch.compile``, these two compare the cost for each pair rather than timing both orders.
   HIP-NN-TS models saved before ``cusp_reg`` was a parameter can have forces that are sensitive to
   roundoff for symmetric structures. Use ``"postmix"`` to reproduce earlier results for them.
-- Added ``USE_SPECIES_POSTMIX`` to group neighbors by species in the first postmix
-  interaction of HIP-NN-TS and HIP-HOP-NN with standard one-hot inputs. This is off by default.
 - Added ``TRITON_AUTOTUNE`` to control how many configurations to try for the triton
   interaction kernels (``"off"``, ``"fast"``, ``"moderate"`` or ``"full"``). The default is ``"fast"``.
 - Use ``custom_kernels.clear_caches()`` to clear the cached pair orderings, interaction

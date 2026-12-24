@@ -17,6 +17,7 @@ from time import perf_counter
 
 import torch
 
+from . import indexmul_operations
 from .. import custom_kernels, settings
 from .indexmul_operations import angsum, mixmsg
 from .utils import _DEVICE_CONTEXT_LOCK, _triton_autotuners
@@ -32,7 +33,7 @@ def postmix(sense, features, weights, pair_first, pair_second, angular=None, spe
         # neighbor's species. Accumulate E[i,f,d,k] into rows indexed by (i,f).
         n_atoms = features.shape[0]
         rows = pair_first * nf_in + species[pair_second]
-        env = angsum(angular, sense, rows, n_atoms * nf_in)
+        env = indexmul_operations.angsum(angular, sense, rows, n_atoms * nf_in)
         env = env.reshape(n_atoms, nf_in, angular.shape[1], n_dist).permute(0, 2, 3, 1)
     else:
         env = custom_kernels.tensor_envsum(angular, sense, features, pair_first, pair_second)
