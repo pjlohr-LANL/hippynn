@@ -3,6 +3,51 @@ from . import indexers
 from torch import Tensor
 
 
+def multistate_forces(energies: Tensor, positions: Tensor, *, states=None, create_graph=True, chunk_size=1) -> Tensor:
+    """Return the negative coordinate gradient of each requested energy column.
+
+    Systems in the batch must be independent. Summing each column over systems
+    then gives the forces without constructing a batch-by-batch Jacobian.
+
+    :param energies: Tensor of shape (systems, states) computed from positions
+        with coordinate gradients enabled.
+    :param positions: Input coordinates of shape (systems, atoms, 3).
+    :param states: Ordered zero-based column indices. Defaults to all states.
+    :param create_graph: Keep derivatives for force training. Set to False for
+        inference to release the shared graph after the last reverse pass.
+    :param chunk_size: Maximum number of states per reverse pass. Values above
+        one use batched vector-Jacobian products, which require batching support
+        in the model's backward operations and may use more memory.
+    :return: Forces of shape (systems, selected states, atoms, 3).
+    """
+    if (energies.ndim != 2 or positions.ndim != 3 or positions.shape[-1] != 3
+            or positions.shape[0] != energies.shape[0]):
+        raise ValueError("Expected energies (systems, states) and positions (systems, atoms, 3)")
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer")
+    states = range(energies.shape[1]) if states is None else tuple(states)
+    if not states or any(type(s) is not int or not 0 <= s < energies.shape[1] for s in states):
+        raise ValueError("Expected one or more zero-based state indices in range")
+
+    totals = energies.sum(dim=0)
+    gradients = []
+    for start in range(0, len(states), chunk_size):
+        chunk = states[start : start + chunk_size]
+        retain = create_graph or start + len(chunk) < len(states)
+        if len(chunk) == 1:
+            grad, = torch.autograd.grad(totals[chunk[0]], positions, create_graph=create_graph, retain_graph=retain)
+            gradients.append(grad.unsqueeze(1))
+        else:
+            # Each row of the identity selects a single energy derivative.
+            selected = torch.stack([totals[s] for s in chunk])
+            grad, = torch.autograd.grad(
+                selected, positions, grad_outputs=torch.eye(len(chunk), device=totals.device, dtype=totals.dtype),
+                is_grads_batched=True, create_graph=create_graph, retain_graph=retain,
+            )
+            gradients.append(grad.transpose(0, 1))
+    return -torch.cat(gradients, dim=1)
+
+
 class NACR(torch.nn.Module):
     """
     Compute NAC vector * ΔE. Originally in hippynn.layers.physics.
