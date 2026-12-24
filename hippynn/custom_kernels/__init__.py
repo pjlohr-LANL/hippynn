@@ -24,6 +24,7 @@ sparse pytorch matrix multiplication for indexmul. For tensor_envsum we prefer `
 when available. Set ``USE_TENSOR_ENV_KERNELS`` to ``"envsum"`` to use the ordinary envsum.
 By default ``mixmsg`` and ``angsum`` use the active indexmul. Set
 ``USE_PREMIX_KERNELS`` to ``"triton"`` to group pairs by atom on supported GPUs.
+Use ``"triton_tiled"`` to split wide tables along the feature axis.
 
 For more information, see :doc:`/user_guide/ckernels`
 

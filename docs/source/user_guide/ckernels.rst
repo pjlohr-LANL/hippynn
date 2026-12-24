@@ -146,7 +146,9 @@ uses the active ``indexmul`` implementation. Set ``USE_PREMIX_KERNELS="triton"``
 group pairs by atom and reuse the premixed features across neighbors, or use
 ``"auto"`` to follow the global backend. The grouped kernels support float32 GPU
 tensors. Tables larger than 4,096 elements after padding, other dtypes and CPU
-tensors use ``indexmul``. Scalar HIP-NN still uses ``featsum``.
+tensors use ``indexmul``. To split wide float32 tables along the feature axis
+instead, set ``USE_PREMIX_KERNELS="triton_tiled"``. This option is never selected
+automatically. Scalar HIP-NN still uses ``featsum``.
 
 Setting ``USE_CUSTOM_KERNELS`` to ``True`` is like using ``"auto"``, except that we raise
 an error if there are no recommended implementations available from triton, numba or cupy.

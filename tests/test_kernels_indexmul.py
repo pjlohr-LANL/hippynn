@@ -164,7 +164,7 @@ def test_premix_products(kernel_settings, implementation, n_pairs, n_left, width
                 messages = custom_kernels.mixmsg(x, table, indices)
                 env = custom_kernels.angsum(x, y, indices, len(table))
             # The 20 by 145 case exceeds the padded size limit for a single program.
-            assert indexmul.called == (implementation == "pytorch" or width == 145)
+            assert indexmul.called == (implementation == "pytorch" or (implementation == "triton" and width == 145))
         inputs = x, y, table
         grads = torch.autograd.grad(messages.square().sum() + env.square().sum(), inputs, create_graph=True)
         second = torch.autograd.grad(sum(g.square().sum() for g in grads), inputs)
