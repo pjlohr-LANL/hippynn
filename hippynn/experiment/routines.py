@@ -7,6 +7,7 @@ import sys
 import collections
 import warnings
 from dataclasses import dataclass
+from functools import partial
 import copy
 import timeit
 
@@ -21,7 +22,7 @@ from .controllers import Controller, is_scheduler_like
 from .device import set_devices
 from .. import tools
 from .assembly import TrainingModules
-from .step_functions import get_step_function
+from .step_functions import StandardStep, get_step_function
 from ..databases import Database
 
 
@@ -110,6 +111,8 @@ def setup_and_train(
     store_best=True,
     store_every=0,
     directory=None,
+    *,
+    parameter_gradients_only=False,
 ):
     """
     :param: training_modules: see :func:`setup_training`
@@ -119,6 +122,7 @@ def setup_and_train(
     :param: store_best: Save a checkpoint for the best model
     :param: store_every: Save a checkpoint for every certain epochs
     :param: directory: directory to save files in, see :data:`~hippynn.tools.active_directory`
+    :param parameter_gradients_only: Skip unused input gradients in force training. See :func:`train_model`.
     :return: See :func:`train_model`
 
     Shortcut for setup_training followed by train_model.
@@ -146,6 +150,7 @@ def setup_and_train(
             metric_tracker=metric_tracker,
             callbacks=None,
             batch_callbacks=None,
+            parameter_gradients_only=parameter_gradients_only,
             store_all_better=store_all_better,
             store_best=store_best,
             store_every=store_every,
@@ -231,6 +236,8 @@ def train_model(
     store_structure_file=True,
     store_metrics=True,
     quiet=False,
+    *,
+    parameter_gradients_only=False,
 ):
     """
     Performs training loop, allows keyboard interrupt. When done,
@@ -248,6 +255,8 @@ def train_model(
     :param store_structure_file: Save the structure file for this experiment
     :param store_metrics: Save the metric tracker for this experiment.
     :param quiet: If True, disable printing during training (still prints testing results).
+    :param parameter_gradients_only: Restrict the final loss backward to optimizer parameters.
+        This can speed up force training when input gradients are unused. See :doc:`/user_guide/performance`.
 
     :return: metric_tracker
 
@@ -303,6 +312,7 @@ def train_model(
             metric_tracker=metric_tracker,
             callbacks=callbacks,
             batch_callbacks=batch_callbacks,
+            parameter_gradients_only=parameter_gradients_only,
             store_best=store_best,
             store_all_better=store_all_better,
             store_every=store_every,
@@ -398,6 +408,28 @@ def test_model(database, evaluator, batch_size, when, metric_tracker=None, split
     return metric_tracker
 
 
+def _get_training_step(optimizer, training_modules, parameter_gradients_only, batch_callbacks=None):
+    step = get_step_function(optimizer)
+    if not parameter_gradients_only:
+        return step
+
+    model, loss, evaluator = training_modules
+    parallel = (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel)
+    if batch_callbacks:
+        reason = "batch callbacks may use input gradients"
+    elif not isinstance(step, StandardStep):
+        reason = "the optimizer uses a non-standard step"
+    elif (torch.distributed.is_available() and torch.distributed.is_initialized()) or any(
+        isinstance(m, parallel) for m in (model, loss, evaluator.model)
+    ):
+        reason = "parallel training requires ordinary backward"
+    else:
+        return partial(step, parameter_gradients_only=True)
+
+    warnings.warn(f"Ignoring parameter_gradients_only because {reason}.", stacklevel=2)
+    return step
+
+
 def training_loop(
     training_modules: TrainingModules,
     database,
@@ -409,6 +441,8 @@ def training_loop(
     store_best,
     store_every,
     quiet,
+    *,
+    parameter_gradients_only=False,
 ):
     """
     Performs a high-level training loop.
@@ -423,6 +457,7 @@ def training_loop(
     :param store_all_better: Save the state dict for each model doing better than a previous one
     :param store_every: Save a checkpoint for every certain epochs
     :param quiet: whether to print information. Setting quiet to true won't prevent progress bars.
+    :param parameter_gradients_only: See :func:`train_model`.
 
     :return: metrics -- the state of the experiment after training
 
@@ -465,8 +500,8 @@ def training_loop(
 
     epoch = metric_tracker.current_epoch
     device = evaluator.model_device
-    step_function = get_step_function(controller.optimizer)
     optimizer = controller.optimizer
+    step_function = _get_training_step(optimizer, training_modules, parameter_gradients_only, batch_callbacks)
 
     continue_training = True  # Assume that nobody ran this function without wanting at least 1 epoch.
 
@@ -582,6 +617,8 @@ def setup_and_profile(
     with_modules=False,
     with_flops=False,
     trace_file: str = "profile_trace.json",
+    *,
+    parameter_gradients_only=False,
 ):
     """
     Profile training for performance analysis.
@@ -598,6 +635,7 @@ def setup_and_profile(
     :param profile_epochs: Number of epochs to profile (default: 3)
     :param batches_per_epoch: Number of batches per epoch to profile (default: 5)
     :param trace_file: Output path for Chrome trace file (default: "profile_trace.json")
+    :param parameter_gradients_only: See :func:`train_model`.
 
     :return: Path to the saved trace file
 
@@ -631,7 +669,7 @@ def setup_and_profile(
     n_targets = len(database.targets)
     device = evaluator.model_device
     optimizer = controller.optimizer
-    step_function = get_step_function(optimizer)
+    step_function = _get_training_step(optimizer, training_modules, parameter_gradients_only)
     
     use_cuda = (device.type == "cuda")
 

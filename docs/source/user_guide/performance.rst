@@ -23,6 +23,23 @@ On CPU they require installing numba.
 Custom kernels are described in more detail :doc:`here </user_guide/ckernels>` here.
 
 
+Force training
+--------------
+
+When fitting forces, hippynn differentiates energies with respect to positions.
+If you only need gradients of the loss for the optimizer, pass
+``parameter_gradients_only=True`` to :func:`~hippynn.experiment.setup_and_train`,
+:func:`~hippynn.experiment.train_model` or :func:`~hippynn.experiment.setup_and_profile`.
+This can skip the final loss gradient with respect to positions while still
+differentiating forces with respect to the model parameters.
+
+Leave this option off (the default) if you use input gradients, hooks on
+other leaves, or reentrant activation checkpointing. Set it again when
+resuming training. Batch callbacks, parallel training, SAM, LBFGS and
+incomplete optimizer coverage of trainable model or loss parameters
+keep their usual backward behavior and issue a warning.
+
+
 Profiling
 ---------
 
