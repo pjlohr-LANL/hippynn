@@ -21,10 +21,12 @@ again for every pair. This also gives us the sum over the pairs of an atom witho
 atomic adds. If k takes only a few values, there is less to gain from sharing the table.
 Then we can use pair_products_kernel, which doesn't need the pairs sorted by atom.
 
-The table and its gradient have to fit in the registers of one program. For larger
-layers and other floating point types we use the active indexmul instead.
+Each table tile and its gradient must fit in a single program. For larger layers
+the triton_tiled implementation splits the feature axis. The triton implementation
+uses indexmul for these layers. Both use indexmul for other floating point types.
 """
 
+from functools import partial
 from itertools import product
 
 import torch
@@ -238,6 +240,11 @@ def pair_products(
     :param rows: (n_pairs,) index tensor indicating the row of the table for each pair
     :param n_rows: number of rows of the table, including those with no pairs
     """
+    # Only the tiled implementation can pass a wide table. A derivative
+    # uses the same dimensions as the original call.
+    _, n_left, n_right = _output_shapes(table, left, right, rows, n_rows)[0]
+    if rows.numel() and n_left and n_right and not _supported(n_left, n_right):
+        return _tiled_products(table, left, right, compute, rows, n_rows)
     return _grouped_products(table, left, right, compute, rows, n_rows)
 
 
@@ -311,20 +318,39 @@ def _supported(n_left, n_right, *operands):
     return left * right <= _MAX_TABLE and all(t.is_cuda and t.dtype == torch.float32 for t in operands)
 
 
-def mixmsg(sense, premixed, pair_second):
+def _tiled_products(table, left, right, compute, rows, n_rows):
+    _, n_left, n_right = _output_shapes(table, left, right, rows, n_rows)[0]
+    left_block, _ = _row_blocks(n_left, 1, True, True)
+    width = _MAX_TABLE // left_block
+    parts = []
+    for start in range(0, n_right, width):
+        q = None if table is None else table[..., start:start + width]
+        m = None if right is None else right[..., start:start + width]
+        parts.append(_grouped_products(q, left, m, compute, rows, n_rows))
+    # Q and M have independent feature columns. X sums over those columns.
+    tables, lefts, rights = zip(*parts, strict=True)
+    return (
+        torch.cat(tables, dim=-1) if compute[0] else tables[0],
+        sum(lefts[1:], lefts[0]) if compute[1] else lefts[0],
+        torch.cat(rights, dim=-1) if compute[2] else rights[0],
+    )
+
+
+def mixmsg(sense, premixed, pair_second, *, tiled=False):
     """See :func:`hippynn.custom_kernels.indexmul_operations.mixmsg`."""
     _check_mixmsg(sense, premixed, pair_second)
-    if not _supported(*premixed.shape[1:], sense, premixed):
+    if not _supported(sense.shape[1], 1 if tiled else premixed.shape[2], sense, premixed):
         return indexmul_operations.mixmsg(sense, premixed, pair_second)
     return pair_products(premixed, sense, None, [False, False, True], pair_second, premixed.shape[0])[2]
 
 
-def angsum(angular, messages, pair_first, n_atoms):
+def angsum(angular, messages, pair_first, n_atoms, *, tiled=False):
     """See :func:`hippynn.custom_kernels.indexmul_operations.angsum`."""
     _check_angsum(angular, messages, pair_first, n_atoms)
-    if not _supported(angular.shape[1], messages.shape[1], angular, messages):
+    if not _supported(angular.shape[1], 1 if tiled else messages.shape[1], angular, messages):
         return indexmul_operations.angsum(angular, messages, pair_first, n_atoms)
     return pair_products(None, angular, messages, [True, False, False], pair_first, n_atoms)[0]
 
 
 triton_premix_kernels = PremixKernels("triton", mixmsg, angsum)
+triton_tiled_premix_kernels = PremixKernels("triton_tiled", partial(mixmsg, tiled=True), partial(angsum, tiled=True))

@@ -129,7 +129,7 @@ def test_indexmul_shapes(kernel_settings, u, v, c, k, owner, backend, dtype, cho
 PREMIX_CASES = PremixKernels.get_available_implementations()
 
 
-# Oversized tables and double precision use the active indexmul.
+# Wide tables exercise the optional feature tiles. Double precision always uses indexmul.
 @pytest.mark.parametrize(
     "n_left,n_right,dtype",
     [
@@ -137,6 +137,7 @@ PREMIX_CASES = PremixKernels.get_available_implementations()
         (4, 120, torch.float32),
         (9, 37, torch.float32),
         (20, 120, torch.float32),
+        (20, 145, torch.float32),
         (33, 130, torch.float32),
         (9, 37, torch.float64),
         (33, 130, torch.float64),

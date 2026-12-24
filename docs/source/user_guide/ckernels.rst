@@ -400,6 +400,12 @@ within 4,096 elements after rounding each dimension up to a power of two, with a
 minimum reduction width of 16 on NVIDIA GPUs. Larger tables, CPU tensors and other
 floating point types use the active ``indexmul`` implementation.
 
+Set ``USE_PREMIX_KERNELS="triton_tiled"`` to split wide float32 tables along the
+feature axis. For example, with 20 sensitivities and 145 features, ``mixmsg`` uses
+tiles of 128 and 17 features. The backward pass sums the contributions of each
+tile to the sensitivity gradient. Tables too large for a single feature still use
+``indexmul``. Automatic selection never enables tiling.
+
 Both implementations require one int32 or int64 index per pair on the same device as the floating point
 operands. The operands must have the same dtype. Callers must supply in-range atom indices. Checking the
 values of the indices during each call would require synchronizing with the GPU.

@@ -131,3 +131,49 @@ def test_table_dot_tiles(premix, monkeypatch, level):
     monkeypatch.setattr(premix, "tuning_parameters", lambda _: (level, 64, False))
     configs = premix._prune_row_products(premix._CONFIGS, args, COMPUTE_TABLE=True)
     assert any(c.kwargs["PAIR_BLOCK"] == 8 for c in configs)
+
+
+def test_tiled_dispatch(premix, monkeypatch):
+    """Wide float32 tables are opt-in. FP64 and oversized rows still use indexmul."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    fallback = object()
+    monkeypatch.setattr(premix.indexmul_operations, "mixmsg", lambda *_: fallback)
+    monkeypatch.setattr(premix.indexmul_operations, "angsum", lambda *_: fallback)
+    tiled = premix.triton_tiled_premix_kernels
+    with FakeTensorMode():
+        rows = torch.empty(7, dtype=torch.long, device="cuda")
+        x = torch.empty(7, 20, device="cuda")
+        q = torch.empty(5, 20, 145, device="cuda")
+        y = tiled.mixmsg(x, q, rows)
+        assert y.shape == (7, 145)
+        assert tiled.angsum(x, y, rows, 5).shape == q.shape
+        assert tiled.mixmsg(x.double(), q.double(), rows) is fallback
+        assert tiled.angsum(x.double(), y.double(), rows, 5) is fallback
+        assert tiled.angsum(x.new_empty((7, 4097)), y, rows, 5) is fallback
+
+
+def test_feature_tile_reductions(premix, monkeypatch):
+    """Use CPU tensor products to check the feature splits and both gradient outputs."""
+    widths = []
+
+    def products(table, left, right, compute, rows, n_rows):
+        selected = table[rows]
+        outer = left.unsqueeze(2) * right.unsqueeze(1)
+        return (
+            torch.zeros_like(table).index_add_(0, rows, outer),
+            (selected * right.unsqueeze(1)).sum(2),
+            (selected * left.unsqueeze(2)).sum(1),
+        )
+
+    def record(table, left, right, *args):
+        widths.append(right.shape[1])
+        return products(table, left, right, *args)
+
+    monkeypatch.setattr(premix, "_grouped_products", record)
+    rows = torch.tensor([3, 3, 0, 1, 0])
+    gen = torch.Generator().manual_seed(42)
+    operands = [torch.randn(shape, generator=gen) for shape in ((5, 20, 321), (5, 20), (5, 321))]
+    args = (*operands, [True, True, True], rows, 5)
+    torch.testing.assert_close(premix._tiled_products(*args), products(*args))
+    assert widths == [128, 128, 65]
