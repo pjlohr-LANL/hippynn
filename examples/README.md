@@ -50,3 +50,44 @@ One backward pass through the loss updates all heads and the shared
 weights. The example also accepts `--network vec` and `--network quad`.
 The analytic data illustrate the training loop and have no fitted
 physical units.
+
+Timing complete updates
+-----------------------
+
+`benchmark_force_training.py` reuses the example's graph, loss and
+AdamW update. It repeats one deterministic synthetic batch on the
+selected device. This isolates compute from disk reads and transfers.
+Use a fresh process for each setting. For a quick CPU check, run
+
+```bash
+OMP_NUM_THREADS=1 HIPPYNN_USE_CUSTOM_KERNELS=False HIPPYNN_USE_ENV_KERNELS=pytorch_raw \
+    python examples/benchmark_force_training.py --batch 2 --width 16 --steps 5
+```
+
+For a GPU comparison, keep the network, dimensions, seed and number
+of updates identical across processes. The PyTorch device name
+`cuda` also applies to ROCm. Use `--device mps` with a supported backend
+on Apple GPUs. This example compares three layer schedules for each
+of two backends.
+
+```bash
+for backend in False triton; do
+    for schedule in auto premix postmix; do
+        HIPPYNN_USE_CUSTOM_KERNELS=$backend HIPPYNN_INTERACTION_SCHEDULE=$schedule \
+            python examples/benchmark_force_training.py --network hop --device cuda \
+                --states 4 --width 145 --batch 64 --atoms 15
+    done
+done
+```
+
+Use `--states 1` for the ground state. Increase `--atoms` for larger systems.
+The last output line is JSON. The first update includes optimizer setup
+and possible compilation. Additional warmups precede synchronized timings
+of gradient clearing, prediction, force construction, loss, backward and
+the optimizer step. Throughput counts molecules per second using the
+median elapsed time. CUDA and ROCm also report peak allocated and reserved
+bytes after warmup, including the resident batch, model and optimizer.
+Inspect the layer orders and bound kernel families before comparing runs.
+Individual operations may fall back for unsupported devices or shapes.
+Repeat in reverse order to check variability. These timings do not
+measure convergence or data loading.
