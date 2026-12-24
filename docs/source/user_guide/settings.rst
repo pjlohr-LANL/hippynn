@@ -95,6 +95,11 @@ The following settings are available:
      - postmix, premix, heuristic, auto
      - auto
      - Call :func:`~hippynn.custom_kernels.clear_caches` after changing this setting.
+   * - USE_SPECIES_POSTMIX
+     - Group neighbors by species for first-layer tensor postmix with standard one-hot inputs. See :doc:`/user_guide/ckernels`.
+     - true, false
+     - false
+     - Yes
    * - TRITON_AUTOTUNE
      - How many configurations to try for the triton interaction kernels. See :doc:`/user_guide/ckernels`.
      - off, fast, moderate, full

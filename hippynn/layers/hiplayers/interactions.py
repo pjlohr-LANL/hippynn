@@ -115,7 +115,7 @@ class InteractLayerVec(InteractLayer):
     def set_extra_state(self, state):
         self.cusp_reg = state["cusp_reg"]
 
-    def forward(self, in_features, pair_first, pair_second, dist_pairs, coord_pairs):
+    def forward(self, in_features, pair_first, pair_second, dist_pairs, coord_pairs, species=None):
 
         sense_vals = self.sensitivity(dist_pairs)
 
@@ -126,7 +126,7 @@ class InteractLayerVec(InteractLayer):
         # Message passing, stack tensors to coalesce custom kernel call.
         # shape (n_atoms, 4, nf_out)
         features_stacked = custom_kernels.interaction_sum(
-            sense_vals, in_features, self.int_weights, pair_first, pair_second, tensors_stacked
+            sense_vals, in_features, self.int_weights, pair_first, pair_second, tensors_stacked, species
         )
 
         # separate to tensor components
@@ -158,7 +158,7 @@ class InteractLayerQuad(InteractLayerVec):
         upper_ind = torch.as_tensor([0, 1, 2, 4, 5], dtype=torch.int64)
         self.register_buffer("upper_ind", upper_ind, persistent=False)  # Static, not part of module state
 
-    def forward(self, in_features, pair_first, pair_second, dist_pairs, coord_pairs):
+    def forward(self, in_features, pair_first, pair_second, dist_pairs, coord_pairs, species=None):
 
         sense_vals = self.sensitivity(dist_pairs)
 
@@ -179,7 +179,7 @@ class InteractLayerQuad(InteractLayerVec):
         # Message passing, stack tensors to coalesce custom kernel call.
         # shape (n_atoms, 9, nf_out)
         features_stacked = custom_kernels.interaction_sum(
-            sense_vals, in_features, self.int_weights, pair_first, pair_second, tensors_stacked
+            sense_vals, in_features, self.int_weights, pair_first, pair_second, tensors_stacked, species
         )
 
         # separate to tensor components
@@ -276,7 +276,7 @@ class HOPInteractionLayer(InteractLayer):
         p += [self.mixing_weights]
         return p
 
-    def forward(self, in_features, pair_first, pair_second, dist_pairs, tensor_rhats):
+    def forward(self, in_features, pair_first, pair_second, dist_pairs, tensor_rhats, species=None):
 
         features_out_selfpart = self.selfint(in_features)
 
@@ -286,7 +286,7 @@ class HOPInteractionLayer(InteractLayer):
         # set up sensitivity for message passing
         sense_scalar = self.sensitivity(dist_pairs)
         tensor_features = custom_kernels.interaction_sum(
-            sense_scalar, in_features, self.int_weights, pair_first, pair_second, tensor_rhats
+            sense_scalar, in_features, self.int_weights, pair_first, pair_second, tensor_rhats, species
         )
 
         # move tensor features to last dimension and compute invariants

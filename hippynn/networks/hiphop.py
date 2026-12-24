@@ -18,7 +18,8 @@ class HipHopnnModule(Hipnn):
     def extra_repr(self):
         return f"n_max={self.n_max}, l_max={self.l_max}"
 
-    def forward(self, features, pair_first, pair_second, pair_dist, pair_coord):
+    def forward(self, features, pair_first, pair_second, pair_dist, pair_coord, *, _one_hot_input=False):
+        species_args = self._species_args(features) if _one_hot_input else ()
         features = features.to(pair_dist.dtype)  # Convert one-hot features to floating point features.
 
         if pair_dist.ndim == 2:
@@ -39,7 +40,8 @@ class HipHopnnModule(Hipnn):
             int_layer = block[0]
             atom_layers = block[1:]
 
-            features = int_layer(features, pair_first, pair_second, pair_dist, tensor_rhats)
+            features = int_layer(features, pair_first, pair_second, pair_dist, tensor_rhats, *species_args)
+            species_args = ()  # Only the input features are one-hot.
             if not self.resnet:
                 features = self.activation(features)
             for lay in atom_layers:

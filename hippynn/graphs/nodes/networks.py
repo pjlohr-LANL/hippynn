@@ -9,7 +9,7 @@ from .pairs import OpenPairIndexer, PeriodicPairIndexer, SparsePairIndexer
 from .tags import PairIndexer
 from .inputs import SpeciesNode, PositionsNode, CellNode
 from ..indextypes import IdxType
-from ... import networks as network_modules
+from ... import networks as network_modules, settings
 
 
 class DefaultNetworkExpansion(ExpandParents):
@@ -126,6 +126,31 @@ class HipnnVec(AutoModule, DefaultNetworkExpansion, Network, SingleNode, _Featur
     input_names = "input_features", "pair_first", "pair_second", "pair_dist", "pair_coord"
     index_state = IdxType.Unlabeled
     auto_module_class = network_modules.hipnn.HipnnVec
+
+    def _forward_kwargs(self, get_module):
+        """Only the standard encoder and its own padding mask guarantee one active feature per atom."""
+
+        if not settings.USE_SPECIES_POSTMIX or settings.INTERACTION_SCHEDULE == "premix":
+            return {}
+
+        def source(output, index):
+            if isinstance(output, IndexNode):
+                module = get_module(output)
+                if type(module) is IndexNode.auto_module_class and module.index == index:
+                    return output.parents[0]
+            return None
+
+        supported = (HipnnVec.auto_module_class, HipnnQuad.auto_module_class, HipHopnn.auto_module_class)
+        if type(get_module(self)) not in supported:
+            return {}
+        padder = source(self.parents[0], 0)
+        if not isinstance(padder, PaddingIndexer) or type(get_module(padder)) is not PaddingIndexer.auto_module_class:
+            return {}
+        features, mask = padder.parents
+        encoder = source(features, 0)
+        if not isinstance(encoder, OneHotEncoder) or type(get_module(encoder)) is not OneHotEncoder.auto_module_class:
+            return {}
+        return {"_one_hot_input": True} if source(mask, 1) is encoder else {}
 
     @parent_expander.match(Node, PairIndexer)
     def expansion2(self, features, pairfinder, **kwargs):

@@ -337,6 +337,22 @@ may still be some start-up time associated with compilation and autotuning of th
 If you are running ``torch.compile``, a dynamic shape can't be used to define dispatch,
 so the dispatch will estimate using a simplified heurstic that doesn't require dynamic shapes.
 
+Grouping neighbors by species
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``HIPPYNN_USE_SPECIES_POSTMIX=True`` before importing hippynn to try a specialized
+first interaction in HIP-NN-TS and HIP-HOP-NN. With one-hot features each neighbor
+contributes to just one channel. We use ``angsum`` to accumulate the angular and radial
+products by central atom and neighbor species, then apply the usual interaction weights.
+This uses the selected indexmul implementation and can change roundoff. Leave it
+disabled when reproducing results from older models with very small ``cusp_reg``.
+
+The option is off by default. It applies to postmix when the graph uses the standard
+one-hot encoder with its own padding mask. Direct network calls, custom encoders and
+autocast keep the usual calculation. The scheduling rules are unchanged, and timings
+are cached separately for this case. To measure the effect alone, use
+``HIPPYNN_INTERACTION_SCHEDULE=postmix`` for both runs.
+
 The indexmul Kernel
 -------------------
 

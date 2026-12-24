@@ -164,6 +164,7 @@ DEFAULT_SETTINGS = {
     "USE_TENSOR_ENV_KERNELS": ("auto", kernel_handler),
     "USE_INDEXMUL_KERNELS": ("auto", kernel_handler),
     "INTERACTION_SCHEDULE": ("auto", schedule_handler),
+    "USE_SPECIES_POSTMIX": (False, bool_or_strtobool),
     "TRITON_AUTOTUNE": ("fast", autotune_handler),
     "USE_POLYNOMIAL_KERNELS": ("auto", kernel_handler),
 }

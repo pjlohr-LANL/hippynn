@@ -252,6 +252,21 @@ class Hipnn(torch.nn.Module):
         params = list(set(params))
         return params
 
+    def _species_args(self, features):
+        """Optional first-layer argument for unpadded OneHotSpecies features verified by the graph."""
+        if getattr(self, "species_set", None) is None or features.dtype != torch.bool:
+            return ()
+        if features.shape[1] != getattr(self, "nf_in", None) or torch.is_autocast_enabled(features.device.type):
+            return ()
+        if not self.blocks:
+            return ()
+        first = self.blocks[0][0]
+        if type(first) is ResNetWrapper:
+            first = first.base_layer
+        if type(first) is not self._interaction_class:
+            return ()
+        return (features.to(torch.uint8).argmax(dim=1),)
+
     def forward(self, features, pair_first, pair_second, pair_dist):
         features = features.to(pair_dist.dtype)  # Convert one-hot features to floating point features.
 
@@ -288,7 +303,8 @@ class HipnnVec(Hipnn):
         # cusp regularization for tensor sensitivity l>0. Defaults to 1e-6.
         super().__init__(*args, cusp_reg=cusp_reg, **kwargs)
 
-    def forward(self, features, pair_first, pair_second, pair_dist, pair_coord):
+    def forward(self, features, pair_first, pair_second, pair_dist, pair_coord, *, _one_hot_input=False):
+        species_args = self._species_args(features) if _one_hot_input else ()
         features = features.to(pair_dist.dtype)  # Convert one-hot features to floating point features.
 
         if pair_dist.ndim == 2:
@@ -303,7 +319,8 @@ class HipnnVec(Hipnn):
             int_layer = block[0]
             atom_layers = block[1:]
 
-            features = int_layer(features, pair_first, pair_second, pair_dist, pair_coord)
+            features = int_layer(features, pair_first, pair_second, pair_dist, pair_coord, *species_args)
+            species_args = ()  # Only the input features are one-hot.
             if not self.resnet:
                 features = self.activation(features)
             for lay in atom_layers:
