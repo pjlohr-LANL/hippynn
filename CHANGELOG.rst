@@ -141,6 +141,8 @@ New Features:
   Inside ``torch.compile``, these two compare the cost for each pair rather than timing both orders.
   HIP-NN-TS models saved before ``cusp_reg`` was a parameter can have forces that are sensitive to
   roundoff for symmetric structures. Use ``"postmix"`` to reproduce earlier results for them.
+- Set ``USE_PREMIX_KERNELS="triton"`` to group neighbor contractions by atom in the
+  HIP-NN-TS and HIP-HOP-NN premix calculation. The default keeps using the active ``indexmul``.
 - Added ``TRITON_AUTOTUNE`` to control how many configurations to try for the triton
   interaction kernels (``"off"``, ``"fast"``, ``"moderate"`` or ``"full"``). The default is ``"fast"``.
 - Use ``custom_kernels.clear_caches()`` to clear the cached pair orderings, interaction

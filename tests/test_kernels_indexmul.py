@@ -9,7 +9,7 @@ import torch
 
 from hippynn import custom_kernels, settings
 from hippynn.custom_kernels import interaction_sums
-from hippynn.custom_kernels.registry import IndexMulKernels
+from hippynn.custom_kernels.registry import IndexMulKernels, PremixKernels
 from hippynn.layers.hiplayers.interactions import HOPInteractionLayer, InteractLayer, InteractLayerQuad, InteractLayerVec
 from hippynn.layers.hiplayers.sensitivity import GaussianSensitivityModule
 from hippynn.layers.hiplayers.tensors import TensorExtractor
@@ -124,18 +124,70 @@ def test_indexmul_shapes(kernel_settings, u, v, c, k, owner, backend, dtype, cho
     torch.testing.assert_close([g.cpu() for g in grads], [g.to(dtype) for g in expected_grads])
 
 
+def test_premix_default(monkeypatch):
+    from hippynn._settings_setup import INITIAL_SETTINGS
+    from hippynn.custom_kernels import indexmul_operations
+
+    # Selecting Triton globally should leave premix on the active indexmul.
+    monkeypatch.setattr(settings, "USE_PREMIX_KERNELS", INITIAL_SETTINGS["USE_PREMIX_KERNELS"])
+    kernels = PremixKernels.select_implementation("triton")
+    assert kernels.mixmsg is indexmul_operations.mixmsg
+    assert kernels.angsum is indexmul_operations.angsum
+
+
+@pytest.mark.parametrize("implementation", PremixKernels.get_available_implementations())
+@pytest.mark.parametrize("n_pairs,n_left,width", [(5, 4, 5), (5, 20, 96), (5, 20, 145), (0, 4, 8)])
+def test_premix_products(kernel_settings, implementation, n_pairs, n_left, width):
+    """Compare values and both derivatives with explicit PyTorch products on the CPU."""
+    kernel_settings.TRITON_AUTOTUNE = "off"
+    kernel_settings.USE_PREMIX_KERNELS = implementation
+    kernel_settings.USE_INDEXMUL_KERNELS = "pytorch"
+    custom_kernels.set_custom_kernels("pytorch")
+    device = "cpu" if implementation == "pytorch" else "cuda"
+    # Repeated pairs, unsorted indices and atoms with no neighbors.
+    rows = torch.tensor([2, 0, 2, 1, 0])[:n_pairs]
+    gen = torch.Generator().manual_seed(0)
+    shapes = (n_left, len(rows)), (width, len(rows)), (width, n_left, 4)
+    values = [torch.randint(-1, 2, shape, generator=gen).movedim(-1, 0) for shape in shapes]
+    values[2] = values[2].transpose(1, 2)
+
+    def evaluate(reference):
+        # Small integers give exact sums even when the reduction order differs.
+        options = ("cpu", torch.float64) if reference else (device, torch.float32)
+        x, y, table = (t.to(*options).requires_grad_() for t in values)
+        if reference:
+            messages = (x.unsqueeze(2) * table[rows]).sum(1)
+            env = torch.zeros_like(table).index_add_(0, rows, x.unsqueeze(2) * y.unsqueeze(1))
+        else:
+            indices = rows.to(device)
+            with patch.object(custom_kernels, "indexmul", wraps=custom_kernels.indexmul) as indexmul:
+                messages = custom_kernels.mixmsg(x, table, indices)
+                env = custom_kernels.angsum(x, y, indices, len(table))
+            # The 20 by 145 case exceeds the padded size limit for a single program.
+            assert indexmul.called == (implementation == "pytorch" or width == 145)
+        inputs = x, y, table
+        grads = torch.autograd.grad(messages.square().sum() + env.square().sum(), inputs, create_graph=True)
+        second = torch.autograd.grad(sum(g.square().sum() for g in grads), inputs)
+        return [t.cpu().double() for t in (messages, env, *grads, *second)]
+
+    torch.testing.assert_close(evaluate(False), evaluate(True), rtol=0, atol=0)
+
+
 @pytest.fixture
 def kernel_settings():
     env, tensor_env = settings.USE_ENV_KERNELS, settings.USE_TENSOR_ENV_KERNELS
     indexmul, polynomial = settings.USE_INDEXMUL_KERNELS, settings.USE_POLYNOMIAL_KERNELS
     schedule, autotune = settings.INTERACTION_SCHEDULE, settings.TRITON_AUTOTUNE
+    premix = settings.USE_PREMIX_KERNELS
     # Use the uncompiled PyTorch reference for postmix, including the envsum inside tensor_envsum.
     settings.USE_ENV_KERNELS = "_pytorch_raw"
     settings.USE_TENSOR_ENV_KERNELS = "envsum"
+    settings.USE_PREMIX_KERNELS = "pytorch"
     settings.USE_INDEXMUL_KERNELS = settings.USE_POLYNOMIAL_KERNELS = "auto"
     yield settings
     settings.USE_ENV_KERNELS, settings.USE_TENSOR_ENV_KERNELS = env, tensor_env
     settings.USE_INDEXMUL_KERNELS, settings.USE_POLYNOMIAL_KERNELS = indexmul, polynomial
+    settings.USE_PREMIX_KERNELS = premix
     settings.INTERACTION_SCHEDULE, settings.TRITON_AUTOTUNE = schedule, autotune
     custom_kernels.clear_caches()
     # Restore automatic selection as well as any per-family overrides.

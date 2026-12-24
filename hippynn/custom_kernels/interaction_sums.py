@@ -18,7 +18,6 @@ from time import perf_counter
 import torch
 
 from .. import custom_kernels, settings
-from .indexmul_operations import angsum, mixmsg
 from .utils import _DEVICE_CONTEXT_LOCK, _triton_autotuners
 
 
@@ -46,8 +45,8 @@ def premix(sense, features, weights, pair_first, pair_second, angular=None):
     if angular is None:
         # featsum gathers from its first atom and accumulates onto its second.
         return custom_kernels.featsum(premixed, sense, pair_second, pair_first)
-    messages = mixmsg(sense, premixed, pair_second)
-    return angsum(angular, messages, pair_first, features.shape[0])
+    messages = custom_kernels.mixmsg(sense, premixed, pair_second)
+    return custom_kernels.angsum(angular, messages, pair_first, features.shape[0])
 
 
 _schedule_cache = {}

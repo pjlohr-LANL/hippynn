@@ -26,7 +26,7 @@ See the :doc:`/user_guide/ckernels` section of the documentation for more inform
 """
 
 from .. import custom_kernels
-from .registry import MessagePassingKernels
+from .registry import MessagePassingKernels, PremixKernels
 
 
 # Note: We use unsqueeze and squeeze rather than indexing, e.g. x[:, :, None] or y[..., 0].
@@ -190,3 +190,4 @@ def angdot(tensor_features, pair_values, pair_first, *, indexmul=None):
 
 
 indexmul_env_kernels = MessagePassingKernels("indexmul", envsum, sensesum, featsum, wrap=False)
+indexmul_premix_kernels = PremixKernels("pytorch", mixmsg, angsum)
