@@ -30,3 +30,23 @@ check out the jupyter notebooks ``graph_exploration.ipynb``.
 first train a model with ``ani_aluminum_example.py``. 
 Then check out ``ase_example.py`` or the ``examples/lammps/``
 directory respectively.
+
+Energy and force training
+-------------------------
+
+Run the following from the repository root with HIPPYNN installed.
+The example generates a small bond scan in memory.
+
+```bash
+python examples/force_training.py
+python examples/force_training.py --states 4 --network hop
+```
+
+Start with one ground-state energy and its negative coordinate gradient.
+For four adiabatic states, four energy heads share the same network.
+Each state has its own energy and force targets. The loss adds RMSE and
+MAE for each target and a single regularization term for the network.
+One backward pass through the loss updates all heads and the shared
+weights. The example also accepts `--network vec` and `--network quad`.
+The analytic data illustrate the training loop and have no fitted
+physical units.
