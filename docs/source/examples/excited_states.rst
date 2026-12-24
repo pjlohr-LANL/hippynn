@@ -40,6 +40,13 @@ By default, the forces can contribute to a training loss. For inference,
 pass ``create_graph=False`` after any other derivatives that need the same
 forward graph. This releases the graph on the last reverse pass.
 
+The default ``chunk_size=1`` computes one derivative at a time. To try two
+states per reverse pass, use ``chunk_size=2`` in the same call. For four
+states, ``chunk_size=4`` computes all four derivatives in a single pass.
+Larger chunks use PyTorch's batched vector-Jacobian products. Some backward
+operations may run more slowly or lack batching support. Check peak memory
+and time the complete training step before choosing a chunk size.
+
 Predicting the transition dipoles is also similar to the ground-state permanent
 dipole::
 
