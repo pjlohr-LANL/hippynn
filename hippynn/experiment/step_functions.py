@@ -13,17 +13,40 @@ This is to provide for the possibility of extension, for example, to schemes wit
 stepping schemes that require additional state, or for the possibility to specifiy
 the step function explicitly within the controller.
 """
+import warnings
+
 from torch.optim import Optimizer, LBFGS
 
 
-def standard_step_fn(optimizer, model, loss, batch_inputs, batch_targets):
+def _backward_inputs(optimizer, model, loss):
+    """Select the current optimizer leaves, or use ordinary backward for this batch."""
+    # Both group membership and requires_grad can change between steps.
+    params = [p for group in optimizer.param_groups for p in group["params"] if p.requires_grad]
+    trainable = (p for module in (model, loss) for p in module.parameters() if p.requires_grad)
+    if not params:
+        reason = "the optimizer has no trainable parameters"
+    elif any(not p.is_leaf for p in params):
+        # Explicit inputs can accumulate gradients on non-leaves that ordinary backward skips.
+        reason = "the optimizer includes a non-leaf tensor"
+    elif not set(params).issuperset(trainable):
+        reason = "the optimizer omits trainable model or loss parameters"
+    else:
+        return params
+
+    warnings.warn(f"Ignoring parameter_gradients_only because {reason}.", stacklevel=2)
+    return None
+
+
+def standard_step_fn(optimizer, model, loss, batch_inputs, batch_targets, *, parameter_gradients_only=False):
     optimizer.zero_grad(set_to_none=True)
     batch_model_outputs = model(*batch_inputs)
 
     # The extra .mean call here deals with an edge case for multi-GPU DataParallel with scalar outputs
     batch_train_loss = loss(*batch_model_outputs, *batch_targets)[0].mean()
 
-    batch_train_loss.backward()
+    # Forces still require position derivatives. Only restrict the final loss backward.
+    inputs = _backward_inputs(optimizer, model, loss) if parameter_gradients_only else None
+    batch_train_loss.backward(inputs=inputs)
     optimizer.step()
     return batch_model_outputs
 

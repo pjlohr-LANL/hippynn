@@ -23,6 +23,27 @@ On CPU they require installing numba.
 Custom kernels are described in more detail :doc:`here </user_guide/ckernels>` here.
 
 
+Force training
+--------------
+
+When fitting forces on a single device, you can skip computing the final loss
+gradient with respect to positions. Pass
+``parameter_gradients_only=True`` to :func:`~hippynn.experiment.setup_and_train`,
+:func:`~hippynn.experiment.train_model` or :func:`~hippynn.experiment.setup_and_profile`.
+hippynn still computes forces from energies and differentiates them with
+respect to the weights. Set the option again when resuming training.
+
+The final backward only accumulates gradients for optimizer parameters.
+Leave the option off (the default) if you rely on other gradients or their
+hooks. Reentrant activation checkpointing can silently omit parameter
+gradients with this option. Use ``use_reentrant=False`` or ordinary backward.
+
+Use ``batch_callbacks=None`` and include all trainable model and loss parameters
+in the optimizer. hippynn warns and uses ordinary backward for batch callbacks,
+parallel training, SAM and LBFGS. It also falls back if the optimizer omits
+a trainable parameter, has none, or includes a trainable non-leaf tensor.
+
+
 Profiling
 ---------
 
