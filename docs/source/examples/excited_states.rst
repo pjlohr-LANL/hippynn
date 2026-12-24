@@ -22,6 +22,24 @@ Note that a `multi-target node` is used here, defined by the keyword
 useful. The database name is simply `E` with a shape of ``(n_molecules,
 n_states+1)``.
 
+To compute forces for specific states, evaluate the energy graph with
+coordinate gradients enabled. For example, with at least two excited states
+and a batch of independent systems, request S2 followed by S0::
+
+    from hippynn.graphs import GraphModule
+    from hippynn.layers.excited import multistate_forces
+
+    energy_model = GraphModule((species, positions), (mol_energy,))
+    coordinates.requires_grad_(True)
+    energies, = energy_model(atomic_numbers, coordinates)
+    forces = multistate_forces(energies, coordinates, states=[2, 0])
+
+The result has shape ``(n_systems, 2, n_atoms, 3)``. Each force is the negative
+coordinate gradient of its energy. Omit ``states`` to compute all columns.
+By default, the forces can contribute to a training loss. For inference,
+pass ``create_graph=False`` after any other derivatives that need the same
+forward graph. This releases the graph on the last reverse pass.
+
 Predicting the transition dipoles is also similar to the ground-state permanent
 dipole::
 

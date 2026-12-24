@@ -3,6 +3,37 @@ from . import indexers
 from torch import Tensor
 
 
+def multistate_forces(energies: Tensor, positions: Tensor, *, states=None, create_graph=True) -> Tensor:
+    """Return the negative coordinate gradient of each requested energy column.
+
+    Systems in the batch must be independent. Summing each column over systems
+    then gives the forces without constructing a batch-by-batch Jacobian.
+
+    :param energies: Tensor of shape (systems, states) computed from positions
+        with coordinate gradients enabled.
+    :param positions: Input coordinates of shape (systems, atoms, 3).
+    :param states: Ordered zero-based column indices. Defaults to all states.
+    :param create_graph: Keep derivatives for force training. Set to False for
+        inference to release the shared graph after the last reverse pass.
+    :return: Forces of shape (systems, selected states, atoms, 3).
+    """
+    if (energies.ndim != 2 or positions.ndim != 3 or positions.shape[-1] != 3
+            or positions.shape[0] != energies.shape[0]):
+        raise ValueError("Expected energies (systems, states) and positions (systems, atoms, 3)")
+    states = range(energies.shape[1]) if states is None else tuple(states)
+    if not states or any(type(s) is not int or not 0 <= s < energies.shape[1] for s in states):
+        raise ValueError("Expected one or more zero-based state indices in range")
+
+    totals = energies.sum(dim=0)
+    gradients = []
+    for i, state in enumerate(states):
+        grad, = torch.autograd.grad(
+            totals[state], positions, create_graph=create_graph, retain_graph=create_graph or i + 1 < len(states)
+        )
+        gradients.append(grad)
+    return -torch.stack(gradients, dim=1)
+
+
 class NACR(torch.nn.Module):
     """
     Compute NAC vector * ΔE. Originally in hippynn.layers.physics.
