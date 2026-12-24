@@ -85,6 +85,11 @@ The following settings are available:
      - auto, true, false, pytorch, pytorch_compile, pytorch_raw, numba, cupy, triton, sparse, indexmul, mps_indexmul
      - auto
      - Not directly, use :func:`~hippynn.custom_kernels.set_custom_kernels`
+   * - USE_PREMIX_KERNELS
+     - Override USE_CUSTOM_KERNELS for mixmsg and angsum in the premix calculation in HIP-NN-TS and HIP-HOP-NN.
+     - auto, true, false, pytorch, triton
+     - pytorch
+     - Not directly, use :func:`~hippynn.custom_kernels.set_custom_kernels`
    * - USE_INDEXMUL_KERNELS
      - Override USE_CUSTOM_KERNELS for indexmul, used in HIP-NN-TS and HIP-HOP-NN premix and when USE_ENV_KERNELS is set to indexmul.
      - auto, true, false, pytorch, sparse, numba, triton, mps

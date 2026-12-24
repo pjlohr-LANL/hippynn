@@ -141,6 +141,13 @@ respectively, independently of ``USE_INDEXMUL_KERNELS``.
 Set ``USE_TENSOR_ENV_KERNELS`` to ``"envsum"`` (or equivalently ``"pytorch"``) to use
 the ordinary ``envsum`` selected by ``USE_ENV_KERNELS``.
 
+For premix in HIP-NN-TS and HIP-HOP-NN, the default ``USE_PREMIX_KERNELS="pytorch"``
+uses the active ``indexmul`` implementation. Set ``USE_PREMIX_KERNELS="triton"`` to
+group pairs by atom and reuse the premixed features across neighbors, or use
+``"auto"`` to follow the global backend. The grouped kernels support float32 GPU
+tensors. Tables larger than 4,096 elements after padding, other dtypes and CPU
+tensors use ``indexmul``. Scalar HIP-NN still uses ``featsum``.
+
 Setting ``USE_CUSTOM_KERNELS`` to ``True`` is like using ``"auto"``, except that we raise
 an error if there are no recommended implementations available from triton, numba or cupy.
 For an individual family, ``True`` means to try all the recommendations for that family,
@@ -156,7 +163,7 @@ to ``True``, not ``"auto"``. See :doc:`settings` for a list of the available opt
 Autotuning the triton kernels
 -----------------------------
 
-The first time we use ``envsum``, ``tensor_envsum``, ``indexmul`` or their derivatives
+The first time we use ``envsum``, ``tensor_envsum``, ``mixmsg``, ``angsum``, ``indexmul`` or their derivatives
 for a given layer size, triton tries a few configurations and uses the fastest one.
 This is the default (``TRITON_AUTOTUNE = "fast"``). We group the numbers of atoms
 or pairs by factors of 16 so we can tune separately for small and large batches.
@@ -357,7 +364,7 @@ written in terms of the same operation. For the derivatives of ``angsum`` we gat
 the gradient of the tensor features at :math:`p_i` and take an inner product with a quantity
 specified for each pair, either :math:`m` or :math:`T`. We call this operation ``angdot``.
 
-We use indexmul for ``mixmsg`` and ``angsum`` in HIP-HOP-NN. You can also use it for
+We can use indexmul for ``mixmsg`` and ``angsum`` in HIP-NN-TS and HIP-HOP-NN. You can also use it for
 ``envsum``, ``sensesum`` and ``featsum`` by setting ``USE_ENV_KERNELS`` to ``"indexmul"``.
 With automatic selection we try triton, mps, numba, sparse and finally dense pytorch.
 For CPU tensors the triton and mps implementations try numba, sparse and dense pytorch, in
