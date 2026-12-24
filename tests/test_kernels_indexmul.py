@@ -9,10 +9,12 @@ import torch
 
 from hippynn import custom_kernels, settings
 from hippynn.custom_kernels import interaction_sums
-from hippynn.custom_kernels.registry import IndexMulKernels
+from hippynn.custom_kernels.registry import IndexMulKernels, PremixKernels
 from hippynn.layers.hiplayers.interactions import HOPInteractionLayer, InteractLayer, InteractLayerQuad, InteractLayerVec
 from hippynn.layers.hiplayers.sensitivity import GaussianSensitivityModule
 from hippynn.layers.hiplayers.tensors import TensorExtractor
+
+from conftest import requires_cuda
 
 INDEXMUL_DEVICES = ["cpu"]
 if torch.cuda.is_available():
@@ -124,18 +126,109 @@ def test_indexmul_shapes(kernel_settings, u, v, c, k, owner, backend, dtype, cho
     torch.testing.assert_close([g.cpu() for g in grads], [g.to(dtype) for g in expected_grads])
 
 
+PREMIX_CASES = PremixKernels.get_available_implementations()
+
+
+# Oversized tables and double precision use the active indexmul.
+@pytest.mark.parametrize(
+    "n_left,n_right,dtype",
+    [
+        (1, 5, torch.float32),
+        (4, 120, torch.float32),
+        (9, 37, torch.float32),
+        (20, 120, torch.float32),
+        (33, 130, torch.float32),
+        (9, 37, torch.float64),
+        (33, 130, torch.float64),
+    ],
+)
+@pytest.mark.parametrize("implementation", PREMIX_CASES)
+def test_premix_kernels(kernel_settings, implementation, dtype, n_left, n_right):
+    """Check mixmsg and angsum with their first and second derivatives, which compute several sums at once."""
+    kernel_settings.TRITON_AUTOTUNE = "off"
+    custom_kernels.clear_caches()
+    gen = torch.Generator().manual_seed(0)
+    # More pairs than fit in one block for the first atom, a repeated pair and none for the last two atoms.
+    rows = torch.cat([torch.zeros(40, dtype=torch.int64), torch.randint(1, 4, (27,), generator=gen)])[torch.randperm(67, generator=gen)]
+    # Small integers keep the sums exact regardless of reduction order. Transposing gives noncontiguous inputs.
+    shapes = (n_left, 67), (n_right, 67), (n_right, n_left, 6)
+    values = [torch.randint(-1, 2, shape, generator=gen).movedim(-1, 0) for shape in shapes]
+    values[2] = values[2].transpose(1, 2)
+
+    def evaluate(kernels, op, device, dtype):
+        left, right, table = (t.to(device, dtype).requires_grad_() for t in values)
+        pairs = rows.to(device)
+        if op == "mixmsg":
+            args, weights = (left, table), right
+            result = kernels.mixmsg(left, table, pairs)
+        else:
+            args, weights = (left, right), table
+            result = kernels.angsum(left, right, pairs, len(table))
+        first_only = torch.autograd.grad(result, args[:1], weights, retain_graph=True)
+        grads = torch.autograd.grad(result, args, weights, create_graph=True)
+        second = torch.autograd.grad(sum(g.square().sum() for g in grads), (*args, weights))
+        return [t.cpu().double() for t in (result, *first_only, *grads, *second)]
+
+    device = "cpu" if implementation == "pytorch" else "cuda"
+    reference = PremixKernels.get_implementation("pytorch")
+    for op in ("mixmsg", "angsum"):
+        actual = evaluate(PremixKernels.get_implementation(implementation), op, device, dtype)
+        torch.testing.assert_close(actual, evaluate(reference, op, "cpu", torch.float64), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("implementation", PREMIX_CASES)
+def test_premix_kernels_without_pairs(implementation):
+    kernels = PremixKernels.get_implementation(implementation)
+    device = "cpu" if implementation == "pytorch" else "cuda"
+    left, right, table = (torch.ones(shape, device=device, requires_grad=True) for shape in ((0, 4), (0, 8), (3, 4, 8)))
+    rows = torch.zeros(0, dtype=torch.int64, device=device)
+    assert kernels.mixmsg(left, table, rows).shape == (0, 8)
+    result = kernels.angsum(left, right, rows, 3)
+    torch.testing.assert_close(result, torch.zeros(3, 4, 8, device=device))
+    assert [g.shape for g in torch.autograd.grad(result, (left, right), table)] == [(0, 4), (0, 8)]
+
+
+@pytest.mark.slow
+@requires_cuda
+@pytest.mark.parametrize("implementation", PREMIX_CASES)
+def test_compiled_premix(implementation):
+    """Compile premix and its derivatives without graph breaks, using the same graph for another batch size."""
+    kernels = PremixKernels.get_implementation(implementation)
+    weights = torch.randn(3, 5, 2, device="cuda")
+
+    compiled = torch.compile(interaction_sums.premix, fullgraph=True, dynamic=True)
+
+    def check(n_atoms):
+        i = torch.arange(n_atoms, device="cuda").repeat(2)
+        j = torch.cat([i[:n_atoms].roll(1), i[:n_atoms].roll(-1)])
+        sense, tensors, features = (torch.randn(n, m, device="cuda", requires_grad=True) for n, m in ((len(i), 3), (len(i), 4), (n_atoms, 2)))
+        results = []
+        for fn in (compiled, interaction_sums.premix):
+            result = fn(sense, features, weights, i, j, tensors)
+            results.append((result, *torch.autograd.grad(result.square().sum(), (sense, features, tensors))))
+        torch.testing.assert_close(*results)
+
+    with patch.multiple(custom_kernels, mixmsg=kernels.mixmsg, angsum=kernels.angsum):
+        check(40)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            check(41)
+
+
 @pytest.fixture
 def kernel_settings():
     env, tensor_env = settings.USE_ENV_KERNELS, settings.USE_TENSOR_ENV_KERNELS
     indexmul, polynomial = settings.USE_INDEXMUL_KERNELS, settings.USE_POLYNOMIAL_KERNELS
     schedule, autotune = settings.INTERACTION_SCHEDULE, settings.TRITON_AUTOTUNE
+    premix = settings.USE_PREMIX_KERNELS
     # Use the uncompiled PyTorch reference for postmix, including the envsum inside tensor_envsum.
     settings.USE_ENV_KERNELS = "_pytorch_raw"
     settings.USE_TENSOR_ENV_KERNELS = "envsum"
+    settings.USE_PREMIX_KERNELS = "pytorch"
     settings.USE_INDEXMUL_KERNELS = settings.USE_POLYNOMIAL_KERNELS = "auto"
     yield settings
     settings.USE_ENV_KERNELS, settings.USE_TENSOR_ENV_KERNELS = env, tensor_env
     settings.USE_INDEXMUL_KERNELS, settings.USE_POLYNOMIAL_KERNELS = indexmul, polynomial
+    settings.USE_PREMIX_KERNELS = premix
     settings.INTERACTION_SCHEDULE, settings.TRITON_AUTOTUNE = schedule, autotune
     custom_kernels.clear_caches()
     # Restore automatic selection as well as any per-family overrides.

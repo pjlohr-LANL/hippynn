@@ -141,6 +141,10 @@ respectively, independently of ``USE_INDEXMUL_KERNELS``.
 Set ``USE_TENSOR_ENV_KERNELS`` to ``"envsum"`` (or equivalently ``"pytorch"``) to use
 the ordinary ``envsum`` selected by ``USE_ENV_KERNELS``.
 
+For angular premix, ``USE_PREMIX_KERNELS`` defaults to ``"pytorch"``, which uses the active
+``indexmul`` implementation, including Triton when selected. Set ``USE_PREMIX_KERNELS`` to
+``"triton"`` to use the grouped kernels, or ``"auto"`` to follow the global backend selection.
+
 Setting ``USE_CUSTOM_KERNELS`` to ``True`` is like using ``"auto"``, except that we raise
 an error if there are no recommended implementations available from triton, numba or cupy.
 For an individual family, ``True`` means to try all the recommendations for that family,
@@ -156,7 +160,7 @@ to ``True``, not ``"auto"``. See :doc:`settings` for a list of the available opt
 Autotuning the triton kernels
 -----------------------------
 
-The first time we use ``envsum``, ``tensor_envsum``, ``indexmul`` or their derivatives
+The first time we use ``envsum``, ``tensor_envsum``, ``mixmsg``, ``angsum``, ``indexmul`` or their derivatives
 for a given layer size, triton tries a few configurations and uses the fastest one.
 This is the default (``TRITON_AUTOTUNE = "fast"``). We group the numbers of atoms
 or pairs by factors of 16 so we can tune separately for small and large batches.
@@ -357,7 +361,7 @@ written in terms of the same operation. For the derivatives of ``angsum`` we gat
 the gradient of the tensor features at :math:`p_i` and take an inner product with a quantity
 specified for each pair, either :math:`m` or :math:`T`. We call this operation ``angdot``.
 
-We use indexmul for ``mixmsg`` and ``angsum`` in HIP-HOP-NN. You can also use it for
+We can use indexmul for ``mixmsg`` and ``angsum`` in HIP-NN-TS and HIP-HOP-NN. You can also use it for
 ``envsum``, ``sensesum`` and ``featsum`` by setting ``USE_ENV_KERNELS`` to ``"indexmul"``.
 With automatic selection we try triton, mps, numba, sparse and finally dense pytorch.
 For CPU tensors the triton and mps implementations try numba, sparse and dense pytorch, in
@@ -379,6 +383,26 @@ the derivatives of ``mixmsg`` and ``angsum``, run for example::
     python -m hippynn.custom_kernels.indexed_bilinear.test_speed_indexmul --all-cpu --accelerator cpu --medium 10
 
 The options are the same as for ``hippynn.custom_kernels.env.test_speed_env``.
+
+
+Kernels for the Premix Calculation
+----------------------------------
+
+With ``USE_PREMIX_KERNELS="triton"``, HIP-NN-TS and HIP-HOP-NN can group pairs by atom in
+:func:`~hippynn.custom_kernels.mixmsg` and :func:`~hippynn.custom_kernels.angsum`.
+Each program can reuse the table of premixed features for all neighbors of an atom.
+For small contractions with a result per pair, the kernel can process unsorted pairs directly.
+During force training the same kernels compute the first and second derivatives.
+Scalar HIP-NN uses ``featsum`` and is unaffected by this setting.
+
+The kernels support float32 CUDA and ROCm tensors. The table for one atom must fit
+within 4,096 elements after rounding each dimension up to a power of two, with a
+minimum reduction width of 16 on NVIDIA GPUs. Larger tables, CPU tensors and other
+floating point types use the active ``indexmul`` implementation.
+
+Both implementations require one int32 or int64 index per pair on the same device as the floating point
+operands. The operands must have the same dtype. Callers must supply in-range atom indices. Checking the
+values of the indices during each call would require synchronizing with the GPU.
 
 
 Polynomial Invariants
