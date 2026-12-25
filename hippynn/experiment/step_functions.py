@@ -16,34 +16,44 @@ the step function explicitly within the controller.
 from torch.optim import Optimizer, LBFGS
 
 
-def standard_step_fn(optimizer, model, loss, batch_inputs, batch_targets):
+def _backward(batch_train_loss, optimizer, model, loss, parameter_gradients_only):
+    inputs = None
+    if parameter_gradients_only:
+        # Skip the gradient for model inputs such as positions, but not for parameters missing from the optimizer.
+        params = [*model.parameters(), *loss.parameters(), *(p for g in optimizer.param_groups for p in g["params"])]
+        inputs = [p for p in dict.fromkeys(params) if p.requires_grad]
+    batch_train_loss.backward(inputs=inputs)
+
+
+def standard_step_fn(optimizer, model, loss, batch_inputs, batch_targets, *, parameter_gradients_only=False):
     optimizer.zero_grad(set_to_none=True)
     batch_model_outputs = model(*batch_inputs)
 
     # The extra .mean call here deals with an edge case for multi-GPU DataParallel with scalar outputs
     batch_train_loss = loss(*batch_model_outputs, *batch_targets)[0].mean()
 
-    batch_train_loss.backward()
+    _backward(batch_train_loss, optimizer, model, loss, parameter_gradients_only)
     optimizer.step()
     return batch_model_outputs
 
 
-def twostep_step_fn(optimizer, model, loss, batch_inputs, batch_targets):
+def twostep_step_fn(optimizer, model, loss, batch_inputs, batch_targets, *, parameter_gradients_only=False):
     # Step function for SAM algorithm.
     optimizer.zero_grad(set_to_none=True)
 
     batch_model_outputs = model(*batch_inputs)
     batch_train_loss = loss(*batch_model_outputs, *batch_targets)[0].mean()
-    batch_train_loss.backward()
+    _backward(batch_train_loss, optimizer, model, loss, parameter_gradients_only)
     optimizer.first_step(zero_grad=True)
 
     batch_model_outputs_2 = model(*batch_inputs)
-    loss(*batch_model_outputs_2, *batch_targets)[0].mean().backward()
+    batch_train_loss_2 = loss(*batch_model_outputs_2, *batch_targets)[0].mean()
+    _backward(batch_train_loss_2, optimizer, model, loss, parameter_gradients_only)
     optimizer.second_step(zero_grad=True)
     return batch_model_outputs
 
 
-def closure_step_fn(optimizer, model, loss, batch_inputs, batch_targets):
+def closure_step_fn(optimizer, model, loss, batch_inputs, batch_targets, *, parameter_gradients_only=False):
     return_outputs = None
 
     def closure():
@@ -53,7 +63,7 @@ def closure_step_fn(optimizer, model, loss, batch_inputs, batch_targets):
         if return_outputs is None:
             return_outputs = batch_model_outputs
         batch_train_loss = loss(*batch_model_outputs, *batch_targets)[0].mean()
-        batch_train_loss.backward()
+        _backward(batch_train_loss, optimizer, model, loss, parameter_gradients_only)
         return batch_train_loss
 
     optimizer.step(closure)

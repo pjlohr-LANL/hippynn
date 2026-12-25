@@ -110,6 +110,7 @@ New Features:
 - Additional examples for pytorch lightning and simple inference
 - Efficient Hessian training using matrix probing techniques.
 - New profiling tool for easily capturing the CPU/GPU efficiency of your experiment.
+- New option ``parameter_gradients_only`` for faster force training.
 - Additional example for multi-fidelity training
 - Additional example for knowledge distillation
 - Added classical charge equilibration methods and associated examples

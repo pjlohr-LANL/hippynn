@@ -23,6 +23,17 @@ On CPU they require installing numba.
 Custom kernels are described in more detail :doc:`here </user_guide/ckernels>` here.
 
 
+Force Training
+--------------
+
+When training to forces, the backward pass of the loss also computes the gradient with respect to the positions,
+which is not used. Pass ``parameter_gradients_only=True`` to :func:`~hippynn.experiment.setup_and_train` or
+:func:`~hippynn.experiment.train_model` to skip it. The gradients of the parameters do not change.
+
+The option is not saved in checkpoints, and is not available with pytorch lightning.
+It does not work with reentrant activation checkpointing.
+
+
 Profiling
 ---------
 

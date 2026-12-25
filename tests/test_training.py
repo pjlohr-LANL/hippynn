@@ -1,5 +1,6 @@
 """Test high‑level training utilities."""
 
+import copy
 import os
 import torch
 import pytest
@@ -33,6 +34,42 @@ def test_train_model(example_training_setup, temporary_directory):
         quiet=True,
     )
     assert result_tracker is not None
+
+
+@ignore_sensitivity_warning
+@ignore_pin_memory_mps_warning
+def test_parameter_gradients_only(example_training_setup, input_nodes, temporary_directory):
+    """The model trains as usual, but without the gradient of the loss with respect to positions."""
+    from hippynn.experiment.routines import setup_training
+
+    training_modules, database, setup_params = example_training_setup
+    setup_params.device = "cpu"
+    input_nodes[1].requires_grad = True
+    initial_state = copy.deepcopy(training_modules.model.state_dict())
+    results = []
+
+    for parameter_gradients_only in [False, True]:
+
+        def check_positions(batch_inputs, batch_model_outputs, batch_targets):
+            positions = batch_inputs[database.inputs.index("coordinates")]
+            assert (positions.grad is None) == parameter_gradients_only
+
+        torch.manual_seed(0)
+        training_modules.model.load_state_dict(initial_state)
+        training_modules, controller, metric_tracker = setup_training(training_modules, setup_params)
+        train_model(
+            training_modules,
+            database,
+            controller,
+            metric_tracker,
+            callbacks=None,
+            batch_callbacks=[check_positions],
+            parameter_gradients_only=parameter_gradients_only,
+        )
+        results.append(copy.deepcopy(training_modules.model.state_dict()))
+
+    for name, value in results[0].items():
+        assert torch.equal(value, results[1][name])
 
 
 @ignore_sensitivity_warning
