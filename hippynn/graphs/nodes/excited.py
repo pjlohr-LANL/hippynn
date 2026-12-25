@@ -93,6 +93,29 @@ class NACRMultiStateNode(AutoModule, SingleNode):
         super().__init__(name, parents, module=module, **kwargs)
 
 
+class MultiStateForceNode(AutoModule, SingleNode):
+    """
+    Compute the forces of every state of a multi-target energy node,
+    with shape (n_molecules, n_atoms, n_states, 3).
+    """
+
+    input_names = "energies", "coordinates"
+    auto_module_class = excited_layers.MultiStateForce
+    auto_module_kwargs = ("batched",)
+
+    def __init__(self, name, parents, batched=False, **kwargs):
+        """
+        :param name: name of the node
+        :param parents: energy node and positions node
+        :param batched: Compute all the states in a single backward pass.
+            This can be faster, but may use more memory.
+        """
+        energy, positions = parents
+        positions.requires_grad = True
+        self.index_state = positions.index_state
+        super().__init__(name, (energy.main_output, positions), batched=batched, **kwargs)
+
+
 class LocalEnergyNode(Energies, ExpandParents, HAtomRegressor, MultiNode):
     """
     Predict a localized energy, with contributions from implicitly computed atoms.

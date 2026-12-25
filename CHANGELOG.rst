@@ -174,6 +174,7 @@ New Features:
 - ``QM9_example.py`` regularizes the charges with their batch hierarchicality (``--charge_hier_weight``) when
   training to charges or dipoles, initializes them with ``hierarchical_charge_initialization``, and uses
   ``AtomizationChargeNode`` with ``--atomization_consistent``.
+- Added ``excited.MultiStateForceNode`` for the forces of each state of a multi-target energy.
 
 
 

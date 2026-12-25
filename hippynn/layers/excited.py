@@ -66,6 +66,30 @@ class NACRMultiState(torch.nn.Module):
         return nacr * dE.unsqueeze(2)
 
 
+class MultiStateForce(torch.nn.Module):
+    """
+    Compute the forces of every energy state.
+
+    :param batched: Compute all the states in a single backward pass. This can be faster, but may use more memory.
+    """
+
+    def __init__(self, batched=False):
+        super().__init__()
+        self.batched = batched
+
+    def forward(self, energies: Tensor, positions: Tensor):
+        # energies shape: n_molecules, n_states
+        # positions shape: n_molecules, n_atoms, 3
+        state_energies = energies.sum(dim=0)
+        if self.batched:
+            select_state = torch.eye(len(state_energies), dtype=energies.dtype, device=energies.device)
+            grads = torch.autograd.grad(state_energies, positions, select_state, create_graph=True, is_grads_batched=True)[0]
+        else:
+            grads = torch.stack([torch.autograd.grad(energy, positions, create_graph=True)[0] for energy in state_energies])
+        # forces shape: n_molecules, n_atoms, n_states, 3
+        return -grads.movedim(0, 2)
+
+
 class LocalEnergy(torch.nn.Module):
     def __init__(self, feature_sizes, first_is_interacting=False):
 

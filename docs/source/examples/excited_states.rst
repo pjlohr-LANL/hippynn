@@ -22,6 +22,15 @@ Note that a `multi-target node` is used here, defined by the keyword
 useful. The database name is simply `E` with a shape of ``(n_molecules,
 n_states+1)``.
 
+For the forces of all states::
+
+    forces = excited.MultiStateForceNode("F", (energy, positions), db_name="F")
+
+The database name is `F` with a shape of ``(n_molecules, n_atoms, n_states+1, 3)``.
+Note that a ``GradientNode`` would give the force of the sum of the states instead.
+Pass ``batched=True`` to compute all the states in a single backward pass. This can be faster
+with the triton kernels, but may use much more memory, especially with the pytorch kernels.
+
 Predicting the transition dipoles is also similar to the ground-state permanent
 dipole::
 

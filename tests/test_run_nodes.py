@@ -118,6 +118,27 @@ def test_run_predictor(example_all_target_nodes, example_box):
 
 
 @ignore_sensitivity_warning
+@pytest.mark.parametrize("batched", [False, True])
+def test_multistate_forces(example_box, neural_network_node, batched):
+    from hippynn.graphs import GraphModule, excited, find_unique_relative, inputs, targets
+
+    positions = find_unique_relative(neural_network_node, inputs.PositionsNode)
+    energy = targets.HEnergyNode("E", neural_network_node, module_kwargs={"n_target": 3})
+    forces = excited.MultiStateForceNode("F", (energy, positions), batched=batched)
+
+    input_nodes = forces.find_relatives(inputs.InputNode)
+    graph = GraphModule(input_nodes, [energy.system_energy, forces]).double()
+    example_box["coordinates"] = example_box["coordinates"].double()
+    example_box["cell"] = example_box["cell"].double()
+    energies, forces = graph(*[example_box[node.db_name] for node in input_nodes])
+
+    assert forces.requires_grad
+    for i in range(3):
+        gradient = torch.autograd.grad(energies[:, i].sum(), example_box["coordinates"], retain_graph=True)[0]
+        assert torch.allclose(forces[:, :, i], -gradient)
+
+
+@ignore_sensitivity_warning
 def test_atomization_conversion(example_box, neural_network_node):
     from hippynn.graphs import targets, base
 
