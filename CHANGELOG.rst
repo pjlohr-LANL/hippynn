@@ -174,6 +174,8 @@ New Features:
 - ``QM9_example.py`` regularizes the charges with their batch hierarchicality (``--charge_hier_weight``) when
   training to charges or dipoles, initializes them with ``hierarchical_charge_initialization``, and uses
   ``AtomizationChargeNode`` with ``--atomization_consistent``.
+- Added ``multistate_forces`` in ``hippynn.layers.excited``, which computes the forces of selected energy states.
+  ``chunk_size`` sets how many states share a backward pass. Larger values can be faster but may use more memory.
 
 
 

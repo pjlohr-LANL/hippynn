@@ -13,14 +13,28 @@ For energies, the node can be constructed just like the ground-state
 counterpart::
 
     energy = targets.HEnergyNode("E", network, module_kwargs={"n_target": n_states + 1})
-    mol_energy = energy.mol_energy
-    mol_energy.db_name = "E"
+    energy.system_energy.db_name = "E"
 
 Note that a `multi-target node` is used here, defined by the keyword
 ``module_kwargs={"n_target": n_states + 1}``. Here, `n_states` is the number of
 *excited* states in consideration. The extra state is for the ground state, which is often
 useful. The database name is simply `E` with a shape of ``(n_molecules,
 n_states+1)``.
+
+For independent molecules, compute the forces for S2 and S0 in that order
+from the energy columns, keeping coordinate gradients enabled::
+
+    from hippynn.graphs import GraphModule
+    from hippynn.layers.excited import multistate_forces
+
+    model = GraphModule((species, positions), (energy.system_energy,))
+    energies, = model(atomic_numbers, coordinates.requires_grad_())
+    forces = multistate_forces(energies, coordinates, states=[2, 0])
+
+The result has shape ``(n_molecules, 2, n_atoms, 3)``. Omit ``states`` for all
+columns. Use ``create_graph=False`` for inference. The default ``chunk_size=1``
+takes one reverse pass per state. Larger values batch the derivatives
+and can increase peak memory substantially, depending on the backend.
 
 Predicting the transition dipoles is also similar to the ground-state permanent
 dipole::
