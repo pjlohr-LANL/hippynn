@@ -84,3 +84,25 @@ def test_weighted_loss_string(energy_force_nodes):
     henergy, forces = energy_force_nodes
     mse_energy_weighted2 = loss.WeightedMSELoss.of_node(henergy, "en_mask")
     mse_force_weighted2 = loss.WeightedMSELoss.of_node(forces, "f_mask")
+
+
+def test_joint_phase_loss():
+    import torch
+    from hippynn.graphs import excited
+
+    n_states = 4
+    i, j = torch.triu_indices(n_states, n_states, offset=1)
+    torch.manual_seed(0)
+    predicted = torch.randn(8, len(i), 9)
+    noise = 0.01 * torch.randn_like(predicted)
+    signs = 2 * torch.randint(2, (8, n_states)) - 1
+    true = (signs[:, i] * signs[:, j]).unsqueeze(2) * (predicted + noise)
+
+    mae, mse = excited.MAEJointPhaseLoss.torch_module, excited.MSEJointPhaseLoss.torch_module
+    assert torch.allclose(mae(predicted, true), noise.abs().mean())
+    assert torch.allclose(mse(predicted, true), noise.square().mean())
+
+    # Flipping a single pair doesn't match any choice of signs for the states.
+    true[:, 0] *= -1
+    assert mae(predicted, true) > 0.1
+    assert mse(predicted, true) > 0.1

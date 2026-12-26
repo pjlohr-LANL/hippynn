@@ -66,6 +66,17 @@ Due to the phase problem, when the loss function is constructed, the
 :class:`~hippynn.graphs.nodes.excited.MSEPhaseLoss` are the `phase-less` version MAE
 and MSE, which take the minimum error over the possible signs of the output.
 
+These losses choose the sign of each pair of states separately. However, the signs of the NACR are not
+independent: they come from one sign for each state, so the sign between states `i` and `j` is the product
+of the signs of `i` and `j`. If the relative signs matter, for example for surface hopping, use
+:class:`~hippynn.graphs.nodes.excited.MAEJointPhaseLoss` and
+:class:`~hippynn.graphs.nodes.excited.MSEJointPhaseLoss`, which choose one sign for each state of each molecule::
+
+    nacr_mae = excited.MAEJointPhaseLoss.of_node(nacr)
+
+These need the NACR between all pairs of states, in the same order as in the output of ``NACRMultiStateNode``.
+The reference values of each molecule must come from a single calculation, so that their signs are consistent.
+
 For a complete script, please take a look at ``examples/excited_states_azomethane.py``.
 
 .. [Li2023] | Machine Learning Framework for Modeling Exciton-Polaritons in Molecular Materials.

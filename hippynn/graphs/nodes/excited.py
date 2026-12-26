@@ -163,9 +163,78 @@ def _mse_with_phases(predict: torch.Tensor, true: torch.Tensor):
     return torch.sum(errors**2) / predict.numel()
 
 
+def _minimum_over_state_phases(errors_plus: torch.Tensor, errors_minus: torch.Tensor):
+    """Choose one sign for each state, to minimize the error of each molecule summed over
+    all pairs of states. The sign of a pair is the product of the signs of its states.
+
+    :param errors_plus: errors if the sign of the pair is +1, shape (n_molecules, n_pairs)
+    :type errors_plus: torch.Tensor
+    :param errors_minus: errors if the sign of the pair is -1, shape (n_molecules, n_pairs)
+    :type errors_minus: torch.Tensor
+    :return: errors, shape (n_molecules,)
+    :rtype: torch.Tensor
+    """
+
+    n_pairs = errors_plus.shape[1]
+    n_states = round((1 + (1 + 8 * n_pairs) ** 0.5) / 2)
+    i, j = torch.triu_indices(n_states, n_states, offset=1, device=errors_plus.device)
+    if len(i) != n_pairs:
+        raise ValueError(f"Expected the couplings between all pairs of states, but got {n_pairs} pairs.")
+    # flipping all the states changes nothing, so the last state is never flipped
+    choices = torch.arange(2 ** (n_states - 1), device=errors_plus.device)
+    flipped = (choices[:, None] >> torch.arange(n_states, device=errors_plus.device)) % 2
+    # errors shape: n_molecules, n_choices, n_pairs
+    errors = torch.where(flipped[:, i] == flipped[:, j], errors_plus[:, None], errors_minus[:, None])
+    return errors.sum(dim=2).min(dim=1).values
+
+
+def _mae_with_joint_phases(predict: torch.Tensor, true: torch.Tensor):
+    """MAE with one phase for each state
+
+    :param predict: predicted values, shape (n_molecules, n_pairs, n_components)
+    :type predict: torch.Tensor
+    :param true: true values
+    :type true: torch.Tensor
+    :return: MAE with one phase for each state
+    :rtype: torch.Tensor
+    """
+
+    errors = _minimum_over_state_phases(
+        torch.abs(true - predict).sum(dim=2),
+        torch.abs(true + predict).sum(dim=2),
+    )
+    return torch.sum(errors) / predict.numel()
+
+
+def _mse_with_joint_phases(predict: torch.Tensor, true: torch.Tensor):
+    """MSE with one phase for each state
+
+    :param predict: predicted values, shape (n_molecules, n_pairs, n_components)
+    :type predict: torch.Tensor
+    :param true: true values
+    :type true: torch.Tensor
+    :return: MSE with one phase for each state
+    :rtype: torch.Tensor
+    """
+
+    errors = _minimum_over_state_phases(
+        torch.square(true - predict).sum(dim=2),
+        torch.square(true + predict).sum(dim=2),
+    )
+    return torch.sum(errors) / predict.numel()
+
+
 class MAEPhaseLoss(_BaseCompareLoss, op=_mae_with_phases):
     pass
 
 
 class MSEPhaseLoss(_BaseCompareLoss, op=_mse_with_phases):
+    pass
+
+
+class MAEJointPhaseLoss(_BaseCompareLoss, op=_mae_with_joint_phases):
+    pass
+
+
+class MSEJointPhaseLoss(_BaseCompareLoss, op=_mse_with_joint_phases):
     pass

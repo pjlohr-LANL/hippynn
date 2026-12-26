@@ -174,6 +174,8 @@ New Features:
 - ``QM9_example.py`` regularizes the charges with their batch hierarchicality (``--charge_hier_weight``) when
   training to charges or dipoles, initializes them with ``hierarchical_charge_initialization``, and uses
   ``AtomizationChargeNode`` with ``--atomization_consistent``.
+- Added ``MAEJointPhaseLoss`` and ``MSEJointPhaseLoss`` for non-adiabatic couplings. They choose one sign for each state,
+  while ``MAEPhaseLoss`` and ``MSEPhaseLoss`` choose the sign of each pair of states separately.
 
 
 
