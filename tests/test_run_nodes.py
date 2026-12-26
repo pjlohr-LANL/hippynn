@@ -54,6 +54,24 @@ def test_local_charge_energy_uses_quadratic_layers():
     assert not torch.allclose(before, after)
 
 
+def test_bond_values(bond_parameters):
+    from hippynn.layers.targets import HBondSymmetric
+
+    torch.manual_seed(0)
+    module = HBondSymmetric(feature_sizes=(3, 4), n_target=2, **bond_parameters)
+    features = [torch.randn(4, 3), torch.randn(4, 4)]
+    pair_first, pair_second = torch.tensor([[0, 2, 1, 3, 0], [1, 0, 3, 2, 3]])
+    pair_dist = torch.tensor([1.0, 1.5, 2.0, 2.5, 3.0])
+
+    bonds, _ = module(features, pair_first, pair_second, pair_dist)
+    sense = module.sensitivity(pair_dist)
+    expected = sum(
+        torch.einsum("pf,pg,ps,stfg->pt", f[pair_first], f[pair_second], sense, w)
+        for f, w in zip(features, module.weights, strict=True)
+    )
+    torch.testing.assert_close(bonds, expected)
+
+
 @pytest.mark.parametrize("operation", ["add", "sub", "mul", "truediv", "pow"])
 def test_node_algebra(operation):
     from hippynn.graphs.nodes.base import ValueNode

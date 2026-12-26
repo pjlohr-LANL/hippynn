@@ -198,6 +198,8 @@ Improvements:
   the number of tensor components, ``n_alpha``, separately from the number of sensitivities.
 - ``ani1x_training.py`` can run on MPS devices, adds L2 regularization (``--l2_weight``, default ``1e-6``),
   and now defaults to ``--tensor_order 3`` (HIP-HOP-NN) and ``--init_lr 1e-4``.
+- ``HBondNode`` is faster. We multiply the features by the weights once for each atom instead of for each
+  pair, and use the custom kernels for the sum over features.
 
 
 
