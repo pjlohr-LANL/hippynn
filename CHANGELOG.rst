@@ -176,6 +176,7 @@ New Features:
   ``AtomizationChargeNode`` with ``--atomization_consistent``.
 - Added ``StateEnergyNode``, which selects one state from a multi-target energy to compute its forces or
   run dynamics on it, and an example, ``excited_states_dynamics.py``.
+- Added ``MultiStateForceNode``, which computes the forces of several states in a single backward pass.
 
 
 

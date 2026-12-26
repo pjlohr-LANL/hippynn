@@ -32,6 +32,18 @@ To train to the forces of the states, select the energy of each state with a
 The database names are `F0`, `F1`, etc., each with a shape of ``(n_molecules, n_atoms, 3)``.
 Note that a ``GradientNode`` of the multi-target energy itself gives the force of the sum of the states.
 
+A :class:`~hippynn.graphs.nodes.excited.MultiStateForceNode` gives the same forces, but computes all
+the states in a single backward pass::
+
+    state_energies = [excited.StateEnergyNode(f"E{i}", energy, state=i) for i in range(n_states + 1)]
+    forces = excited.MultiStateForceNode("F", (positions, *state_energies))
+    for i, force in enumerate(forces.children):
+        force.db_name = f"F{i}"
+
+This can be faster with the triton kernels. With the pytorch and mps kernels it can be slower, and it may
+use much more memory. It always computes all of its states, so use a ``GradientNode`` to run dynamics on
+one state.
+
 The selected energy can also be used to run dynamics on that state, for example with an
 :doc:`ASE calculator </examples/ase_calculator>`. These dynamics are adiabatic: they do not include
 hops between the states. Where two states cross, their energies have a kink that the model smooths out.
